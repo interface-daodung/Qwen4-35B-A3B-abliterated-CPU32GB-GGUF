@@ -1,0 +1,93 @@
+﻿#!/usr/bin/env bash
+set -euo pipefail
+
+# Cấu hình mặc định (có thể override bằng biến môi trường)
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8080}"
+THREADS="${THREADS:-14}"
+CTX="${CTX:-49152}"
+MTP_N_MAX="${MTP_N_MAX:-6}"
+SKIP_RTR="${SKIP_RTR:-1}"
+DROP_CACHES="${DROP_CACHES:-1}"
+
+BIN="$HOME/ik_llama_qwen4/build/bin/llama-server"
+ART="$HOME/qwen4_artifacts"
+MODEL="${MODEL_PATH:-$HOME/models/Qwen4-35B-A3B-abliterated-v1.0-MIX-Q4_K-00001-of-00002.gguf}"
+
+if [[ ! -x "$BIN" ]]; then
+  echo "[LỖI] Không tìm thấy binary: $BIN" >&2
+  exit 1
+fi
+if [[ ! -f "$MODEL" ]]; then
+  echo "[LỖI] Không tìm thấy model: $MODEL" >&2
+  exit 1
+fi
+if [[ ! -f "$ART/scr512.bin" ]]; then
+  echo "[LỖI] Không tìm thấy artifacts tại: $ART" >&2
+  exit 1
+fi
+
+# Dọn page cache cũ nếu cần để tránh tụt tốc độ decode do RAM bị chiếm
+echo "=== Trạng thái RAM trước khi chạy ==="
+free -h
+if [[ "$DROP_CACHES" == "1" ]]; then
+  BUFF_MIB=$(free -m | awk '/^Mem:/ {print $6}')
+  AVAIL_MIB=$(free -m | awk '/^Mem:/ {print $7}')
+  if (( BUFF_MIB > 2048 || AVAIL_MIB < 22000 )); then
+    echo "[RAM] Phát hiện buff/cache=${BUFF_MIB}MiB, available=${AVAIL_MIB}MiB -> thử drop_caches..."
+    if sudo -n true 2>/dev/null; then
+      sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+      echo "[RAM] Đã dọn cache thành công:"
+      free -h
+    else
+      echo "[CẢNH BÁO] Cần mật khẩu sudo để drop_caches (hoặc chạy: wsl --shutdown từ Windows)."
+      echo "           Đang chạy thử với sudo (bấm Ctrl+C để bỏ qua nếu muốn):"
+      sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null || true
+      free -h
+    fi
+  fi
+fi
+
+ENVV=(
+  LLAMA_DN_S0_FUSE=1
+  LLAMA_DN_REPLAY=1
+  LLAMA_DN_NTCOPY=1
+  LLAMA_HC_NTCOPY=1
+  LLAMA_DRAFT_HEAD_ROWS="$ART/py65536.txt"
+  LLAMA_DRAFT_HEAD_DYNAMIC=1
+  LLAMA_DRAFT_HEAD_MAX=73728
+  LLAMA_DRAFT_SPARSE=1
+  LLAMA_DRAFT_SPARSE_UPD=1
+  LLAMA_DRAFT_LR="$ART/dbasis256.bin"
+  LLAMA_DRAFT_LR_G=10
+  LLAMA_HEAD_LR="$ART/scr512.bin"
+  LLAMA_HEAD_LR_K=256
+  LLAMA_HEAD_LR_G=12
+  LLAMA_GRAPH_SLOTS=6
+  LLAMA_GREEDY_AVX2=1
+  LLAMA_LOGITS_ALIAS=1
+  LLAMA_MASK_VIS=1
+  LLAMA_ROUTER_BF16=1
+  LLAMA_RTR_VIEWS=1
+  LLAMA_Q5R4_1MADD=1
+)
+
+if [[ "$SKIP_RTR" == "1" ]]; then
+  ENVV+=("LLAMA_RTR_SKIP=_exps,blk.40.")
+fi
+
+echo "=== Khởi chạy Qwen4 llama-server ==="
+echo "URL     : http://${HOST}:${PORT}"
+echo "Model   : $MODEL"
+echo "Threads : $THREADS | Ctx: $CTX | MTP n_max: $MTP_N_MAX | SkipRtr: $SKIP_RTR"
+
+exec env "${ENVV[@]}" "$BIN" \
+  --host "$HOST" --port "$PORT" \
+  -m "$MODEL" \
+  --jinja -np 1 -dple \
+  -c "$CTX" -ctk q8_0 -ctv q8_0 \
+  -t "$THREADS" -tb "$THREADS" \
+  -mtprot q2_K \
+  --spec-type "mtp:n_max=$MTP_N_MAX" \
+  -rtr --metrics \
+  "$@"

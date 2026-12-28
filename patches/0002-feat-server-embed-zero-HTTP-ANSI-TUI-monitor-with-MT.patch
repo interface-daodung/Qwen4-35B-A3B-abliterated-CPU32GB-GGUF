@@ -1,0 +1,1481 @@
+From 2376a1ab2dbbc0e56a312525522a8056dff95fc0 Mon Sep 17 00:00:00 2001
+From: MiniPC <local@localhost>
+Date: Mon, 28 Dec 2026 13:18:52 +0000
+Subject: [PATCH] feat(server): embed zero-HTTP ANSI TUI monitor with MTP
+ Accept % and Cache Hit %
+
+---
+ examples/server/CMakeLists.txt     |   5 +
+ examples/server/server-context.cpp |  98 ++++
+ examples/server/server-sysinfo.cpp | 181 +++++++
+ examples/server/server-sysinfo.h   |  46 ++
+ examples/server/server-telemetry.h | 170 +++++++
+ examples/server/server-tui.cpp     | 735 +++++++++++++++++++++++++++++
+ examples/server/server-tui.h       |  48 ++
+ examples/server/server.cpp         |  38 +-
+ 8 files changed, 1320 insertions(+), 1 deletion(-)
+ create mode 100644 examples/server/server-sysinfo.cpp
+ create mode 100644 examples/server/server-sysinfo.h
+ create mode 100644 examples/server/server-telemetry.h
+ create mode 100644 examples/server/server-tui.cpp
+ create mode 100644 examples/server/server-tui.h
+
+diff --git a/examples/server/CMakeLists.txt b/examples/server/CMakeLists.txt
+index 18718bc..d778033 100755
+--- a/examples/server/CMakeLists.txt
++++ b/examples/server/CMakeLists.txt
+@@ -24,6 +24,11 @@ set(TARGET_SRCS
+     server-decision.h
+     server-context.cpp
+     server-context.h
++    server-telemetry.h
++    server-sysinfo.h
++    server-sysinfo.cpp
++    server-tui.h
++    server-tui.cpp
+ )
+ set(PUBLIC_ASSETS
+     index.html.gz
+diff --git a/examples/server/server-context.cpp b/examples/server/server-context.cpp
+index f9739f9..8ce5a5b 100755
+--- a/examples/server/server-context.cpp
++++ b/examples/server/server-context.cpp
+@@ -1,5 +1,6 @@
+ #include <cstdlib>
+ #include "server-context.h"
++#include "server-telemetry.h"
+ #include "server-chat.h"
+ #include "server-common.h"
+ #include "server-task.h"
+@@ -458,6 +459,25 @@ void server_context::init() {
+     }
+ 
+     metrics.init();
++    {
++        auto & tel = get_llm_telemetry();
++        tel.n_ctx = params_base.n_ctx;
++        tel.n_threads = params_base.n_threads;
++        tel.mtp_n_max = params_base.speculative.get_max_stage_n_max();
++        try {
++            json mem = get_memory_data();
++            uint64_t kv_bytes = 0;
++            for (const auto & row : mem) {
++                if (row.contains("context") && row["context"].is_number_unsigned()) {
++                    kv_bytes += row["context"].get<uint64_t>();
++                } else if (row.contains("context") && row["context"].is_number_integer()) {
++                    int64_t v = row["context"].get<int64_t>();
++                    if (v > 0) kv_bytes += static_cast<uint64_t>(v);
++                }
++            }
++            tel.kv_alloc_bytes.store(kv_bytes, std::memory_order_relaxed);
++        } catch (...) {}
++    }
+ 
+     bool reuse_forced_off = false;
+     if (llama_model_is_openpangu(model) && params_base.has_mtp &&
+@@ -952,6 +972,11 @@ void server_metrics::init() {
+ }
+ 
+ void server_metrics::on_prompt_eval(const server_slot& slot) {
++    if (slot.n_prompt_tokens_processed > 0 && slot.t_prompt_processing > 0.0) {
++        get_llm_telemetry().prompt_tps.store(
++            1000.0 * slot.n_prompt_tokens_processed / slot.t_prompt_processing,
++            std::memory_order_relaxed);
++    }
+     n_prompt_tokens_processed_total += slot.n_prompt_tokens_processed;
+     n_prompt_tokens_processed += slot.n_prompt_tokens_processed;
+     t_prompt_processing += slot.t_prompt_processing;
+@@ -4903,6 +4928,24 @@ void server_context::release_slot_after_final_response(server_slot & slot) {
+         create_checkpoint(slot);
+     }
+     llama_dprof_lap("s9c:final_ckpt");
++    {
++        auto & tel = get_llm_telemetry();
++        const int64_t now_us = ggml_time_us();
++        const double gen_ms = (slot.t_start_generation > 0 && now_us > slot.t_start_generation)
++            ? (now_us - slot.t_start_generation) / 1e3
++            : slot.t_token_generation;
++        const double tot_s = (slot.t_start_process_prompt > 0 && now_us > slot.t_start_process_prompt)
++            ? (now_us - slot.t_start_process_prompt) / 1e6
++            : (slot.t_prompt_processing + gen_ms) / 1e3;
++        const double tps = (slot.n_decoded > 0 && gen_ms > 0.0) ? (1000.0 * slot.n_decoded / gen_ms) : 0.0;
++        const int32_t p_tok = slot.n_prompt_tokens;
++        const int32_t r_tok = slot.n_prompt_tokens_cache > 0
++            ? slot.n_prompt_tokens_cache
++            : std::max<int32_t>(0, p_tok - slot.n_prompt_tokens_processed);
++        const char * st_str = slot.stopped_limit ? "Lim" : "Done";
++        tel.record_request_done(st_str, p_tok, r_tok, slot.n_decoded, tps, tot_s, slot.n_draft_accepted, slot.n_draft_total);
++        tel.cur_tps.store(0.0, std::memory_order_relaxed);
++    }
+     slot.release();
+     slot.released = true;
+     metrics.on_prediction(slot);
+@@ -5511,8 +5554,61 @@ void server_context::update_slots() {
+     // release slots
+     release_slots();
+ 
++    auto sync_tui_live = [&](bool pre_decode) {
++        auto & tel = get_llm_telemetry();
++        const int32_t deferred = static_cast<int32_t>(queue_tasks.queue_tasks_deferred.size());
++        tel.queued_requests.store(deferred, std::memory_order_relaxed);
++        if (ctx != nullptr) {
++            tel.kv_used_tokens.store(llama_get_kv_cache_token_count(ctx), std::memory_order_relaxed);
++            tel.kv_used_cells.store(llama_get_kv_cache_used_cells(ctx), std::memory_order_relaxed);
++        }
++        const server_slot * active = nullptr;
++        for (const auto & sl : slots) {
++            if (sl.is_processing()) { active = &sl; break; }
++        }
++        if (!active) {
++            tel.state.store(static_cast<int32_t>(deferred > 0 ? llm_tui_state::QUEUED : llm_tui_state::IDLE), std::memory_order_relaxed);
++            tel.cur_tps.store(0.0, std::memory_order_relaxed);
++            return;
++        }
++        const int32_t max_pred = active->params.n_predict > 0
++            ? active->params.n_predict
++            : (active->n_remaining > 0 ? (active->n_decoded + active->n_remaining) : 0);
++        tel.on_task_begin(active->id_task, max_pred);
++        if (max_pred > 0) tel.cur_max_tokens.store(max_pred, std::memory_order_relaxed);
++
++        const int32_t p_tok = active->n_prompt_tokens;
++        const int32_t r_tok = active->n_prompt_tokens_cache > 0
++            ? active->n_prompt_tokens_cache
++            : (active->n_past_prompt > 0 && active->n_decoded == 0 ? active->n_past_prompt : 0);
++        if (p_tok > 0) {
++            tel.cur_prompt_tokens.store(p_tok, std::memory_order_relaxed);
++            tel.last_prompt_tokens.store(p_tok, std::memory_order_relaxed);
++        }
++        if (r_tok >= 0 && p_tok > 0) {
++            const int32_t rs = std::min(p_tok, r_tok);
++            tel.cur_reused_tokens.store(rs, std::memory_order_relaxed);
++            tel.last_reused_tokens.store(rs, std::memory_order_relaxed);
++        }
++        tel.cur_output_tokens.store(active->n_decoded, std::memory_order_relaxed);
++        if (active->n_draft_total > 0) {
++            tel.draft_total.store(active->n_draft_total, std::memory_order_relaxed);
++            tel.draft_accepted.store(active->n_draft_accepted, std::memory_order_relaxed);
++        }
++        if (active->n_decoded == 0 || (pre_decode && active->n_past_prompt < active->n_prompt_tokens && active->n_prompt_tokens > 0)) {
++            tel.state.store(static_cast<int32_t>(llm_tui_state::READING), std::memory_order_relaxed);
++        } else {
++            tel.state.store(static_cast<int32_t>(llm_tui_state::GENERATING), std::memory_order_relaxed);
++            if (active->t_start_generation > 0) {
++                const double gms = std::max<double>(1.0, (ggml_time_us() - active->t_start_generation) / 1e3);
++                tel.cur_tps.store(1000.0 * active->n_decoded / gms, std::memory_order_relaxed);
++            }
++        }
++    };
++
+     // check if all slots are idle
+     if (slots_idle()) {
++        sync_tui_live(false);
+         return;
+     }
+ 
+@@ -5650,9 +5746,11 @@ void server_context::update_slots() {
+     }
+ 
+     // process the created batch of tokens
++    sync_tui_live(true);
+     llama_dprof_lap("s2:pending+ckpt_before_draft");
+     process_batch_tokens(n_batch); // Decode with batch
+     llama_dprof_lap("s9:process_tail");
++    sync_tui_live(false);
+ 
+     LOG_VERBOSE("run slots completed", {});
+ }
+diff --git a/examples/server/server-sysinfo.cpp b/examples/server/server-sysinfo.cpp
+new file mode 100644
+index 0000000..6070cec
+--- /dev/null
++++ b/examples/server/server-sysinfo.cpp
+@@ -0,0 +1,181 @@
++#include "server-sysinfo.h"
++#include <algorithm>
++#include <cctype>
++#include <chrono>
++#include <dirent.h>
++#include <fstream>
++#include <sstream>
++#include <thread>
++#include <unistd.h>
++
++static int64_t steady_now_us() {
++    using namespace std::chrono;
++    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++static bool read_u64_file(const std::string & path, uint64_t & out) {
++    std::ifstream f(path);
++    return f.is_open() && static_cast<bool>(f >> out);
++}
++
++llm_sysinfo_reader::llm_sysinfo_reader() {
++    detect_env_and_sensors();
++    (void) sample();
++}
++
++void llm_sysinfo_reader::detect_env_and_sensors() {
++#if defined(__linux__)
++    {
++        std::ifstream f("/proc/version");
++        std::string line;
++        if (std::getline(f, line)) {
++            if (line.find("microsoft") != std::string::npos ||
++                line.find("Microsoft") != std::string::npos ||
++                line.find("WSL") != std::string::npos) is_wsl_ = true;
++        }
++    }
++    const std::string rapl_base = "/sys/class/powercap/intel-rapl:0";
++    uint64_t dummy = 0;
++    if (read_u64_file(rapl_base + "/energy_uj", dummy)) {
++        rapl_energy_path_ = rapl_base + "/energy_uj";
++        uint64_t uw = 0;
++        if (read_u64_file(rapl_base + "/constraint_0_power_limit_uw", uw) && uw > 0) {
++            rapl_limit_w_ = static_cast<double>(uw) / 1e6;
++        }
++    }
++    DIR * dir = opendir("/sys/class/hwmon");
++    if (dir) {
++        struct dirent * ent;
++        while ((ent = readdir(dir)) != nullptr) {
++            if (ent->d_name[0] == '.') continue;
++            std::string base = std::string("/sys/class/hwmon/") + ent->d_name;
++            std::ifstream nf(base + "/name");
++            std::string name;
++            if (nf >> name && (name == "coretemp" || name == "k10temp" || name == "zenpower" || name == "acpitz")) {
++                std::string tp = base + "/temp1_input";
++                uint64_t t = 0;
++                if (read_u64_file(tp, t)) { hwmon_temp_path_ = tp; break; }
++            }
++        }
++        closedir(dir);
++    }
++#endif
++}
++
++llm_sysinfo_snapshot llm_sysinfo_reader::sample() {
++    llm_sysinfo_snapshot s;
++    s.is_wsl = is_wsl_;
++    s.total_threads = static_cast<int32_t>(std::thread::hardware_concurrency());
++#if defined(__linux__)
++    const int64_t now_us = steady_now_us();
++    const double dt_s = initialized_ ? std::max(0.001, static_cast<double>(now_us - prev_time_us_) / 1e6) : 0.0;
++    {
++        std::ifstream f("/proc/stat");
++        std::string line;
++        int32_t core_idx = 0, active = 0;
++        while (std::getline(f, line)) {
++            if (line.rfind("cpu ", 0) == 0) {
++                std::istringstream iss(line);
++                std::string lbl; uint64_t u=0,n=0,sy=0,id=0,io=0,ir=0,so=0,st=0;
++                iss >> lbl >> u >> n >> sy >> id >> io >> ir >> so >> st;
++                uint64_t ia = id + io, tot = u+n+sy+ia+ir+so+st;
++                if (initialized_ && tot > prev_cpu_total_) {
++                    uint64_t dt = tot - prev_cpu_total_, di = ia >= prev_cpu_idle_ ? ia - prev_cpu_idle_ : 0;
++                    s.cpu_total_pct = 100.0 * static_cast<double>(dt - di) / static_cast<double>(dt);
++                }
++                prev_cpu_total_ = tot; prev_cpu_idle_ = ia;
++            } else if (line.rfind("cpu", 0) == 0 && core_idx < 256) {
++                std::istringstream iss(line);
++                std::string lbl; uint64_t u=0,n=0,sy=0,id=0,io=0,ir=0,so=0,st=0;
++                iss >> lbl >> u >> n >> sy >> id >> io >> ir >> so >> st;
++                uint64_t ia = id + io, tot = u+n+sy+ia+ir+so+st;
++                if (initialized_ && core_idx < core_count_ && tot > prev_cores_[core_idx].total) {
++                    uint64_t dt = tot - prev_cores_[core_idx].total;
++                    uint64_t di = ia >= prev_cores_[core_idx].idle ? ia - prev_cores_[core_idx].idle : 0;
++                    if (100.0 * static_cast<double>(dt - di) / static_cast<double>(dt) >= 15.0) active++;
++                }
++                prev_cores_[core_idx] = {tot, ia};
++                core_idx++;
++            } else if (line.rfind("cpu", 0) != 0) break;
++        }
++        core_count_ = core_idx;
++        if (core_idx > 0) s.total_threads = core_idx;
++        s.active_threads = active;
++    }
++    {
++        std::ifstream f("/proc/meminfo");
++        std::string key, unit; uint64_t val = 0;
++        uint64_t mt=0, ma=0, mf=0, bu=0, ca=0, st=0, sf=0;
++        while (f >> key >> val >> unit) {
++            if      (key == "MemTotal:")     mt = val * 1024ULL;
++            else if (key == "MemAvailable:") ma = val * 1024ULL;
++            else if (key == "MemFree:")      mf = val * 1024ULL;
++            else if (key == "Buffers:")      bu = val * 1024ULL;
++            else if (key == "Cached:")       ca = val * 1024ULL;
++            else if (key == "SwapTotal:")    st = val * 1024ULL;
++            else if (key == "SwapFree:")     sf = val * 1024ULL;
++        }
++        s.ram_total_b = mt;
++        s.ram_free_b  = ma > 0 ? ma : mf;
++        s.ram_used_b  = mt >= s.ram_free_b ? mt - s.ram_free_b : 0;
++        s.ram_cache_b = bu + ca;
++        s.swap_total_b = st;
++        s.swap_used_b  = st >= sf ? st - sf : 0;
++    }
++    {
++        std::ifstream f("/proc/vmstat");
++        std::string key; uint64_t val = 0, pi=0, po=0, pm=0;
++        while (f >> key >> val) {
++            if      (key == "pswpin")     pi = val;
++            else if (key == "pswpout")    po = val;
++            else if (key == "pgmajfault") pm = val;
++        }
++        double psz = static_cast<double>(sysconf(_SC_PAGESIZE));
++        if (initialized_ && dt_s > 0.0) {
++            if (pi >= prev_pswpin_)  s.swap_in_mbps  = (pi - prev_pswpin_) * psz / 1048576.0 / dt_s;
++            if (po >= prev_pswpout_) s.swap_out_mbps = (po - prev_pswpout_) * psz / 1048576.0 / dt_s;
++            if (pm >= prev_pgmajfault_) s.pgmajfault_delta = pm - prev_pgmajfault_;
++        }
++        prev_pswpin_ = pi; prev_pswpout_ = po; prev_pgmajfault_ = pm;
++    }
++    {
++        std::ifstream f("/proc/diskstats");
++        std::string line; uint64_t rsum=0, wsum=0;
++        while (std::getline(f, line)) {
++            std::istringstream iss(line); int maj=0, min=0; std::string dev;
++            uint64_t ri=0, rm=0, rs=0, rms=0, wi=0, wm=0, ws=0;
++            if (!(iss >> maj >> min >> dev >> ri >> rm >> rs >> rms >> wi >> wm >> ws)) continue;
++            if (dev.rfind("ram", 0) == 0 || dev.rfind("loop", 0) == 0) continue;
++            if (dev.size() >= 4 && (dev.rfind("sd", 0) == 0 || dev.rfind("vd", 0) == 0) &&
++                std::isdigit(static_cast<unsigned char>(dev.back()))) continue;
++            rsum += rs; wsum += ws;
++        }
++        if (initialized_ && dt_s > 0.0) {
++            if (rsum >= prev_rd_sectors_) s.disk_read_mbps  = (rsum - prev_rd_sectors_) * 512.0 / 1048576.0 / dt_s;
++            if (wsum >= prev_wr_sectors_) s.disk_write_mbps = (wsum - prev_wr_sectors_) * 512.0 / 1048576.0 / dt_s;
++        }
++        prev_rd_sectors_ = rsum; prev_wr_sectors_ = wsum;
++    }
++    if (!rapl_energy_path_.empty()) {
++        uint64_t uj = 0;
++        if (read_u64_file(rapl_energy_path_, uj)) {
++            if (initialized_ && dt_s > 0.0 && uj >= prev_rapl_uj_) {
++                s.cpu_power_w = static_cast<double>(uj - prev_rapl_uj_) / 1e6 / dt_s;
++                s.cpu_power_limit_w = rapl_limit_w_;
++                s.has_power = true;
++            }
++            prev_rapl_uj_ = uj;
++        }
++    }
++    if (!hwmon_temp_path_.empty()) {
++        uint64_t mc = 0;
++        if (read_u64_file(hwmon_temp_path_, mc) && mc > 0) {
++            s.cpu_temp_c = static_cast<double>(mc) / 1000.0;
++            s.has_temp = true;
++        }
++    }
++    prev_time_us_ = now_us;
++    initialized_ = true;
++#endif
++    return s;
++}
+diff --git a/examples/server/server-sysinfo.h b/examples/server/server-sysinfo.h
+new file mode 100644
+index 0000000..c52b475
+--- /dev/null
++++ b/examples/server/server-sysinfo.h
+@@ -0,0 +1,46 @@
++#pragma once
++#include <cstdint>
++#include <string>
++
++struct llm_sysinfo_snapshot {
++    double  cpu_total_pct   = 0.0;
++    int32_t active_threads  = 0;
++    int32_t total_threads   = 0;
++    bool    has_power       = false;
++    double  cpu_power_w     = 0.0;
++    double  cpu_power_limit_w = 0.0;
++    bool    has_temp        = false;
++    double  cpu_temp_c      = 0.0;
++    uint64_t ram_total_b    = 0;
++    uint64_t ram_used_b     = 0;
++    uint64_t ram_free_b     = 0;
++    uint64_t ram_cache_b    = 0;
++    uint64_t swap_total_b   = 0;
++    uint64_t swap_used_b    = 0;
++    double   swap_in_mbps   = 0.0;
++    double   swap_out_mbps  = 0.0;
++    uint64_t pgmajfault_delta = 0;
++    double   disk_read_mbps  = 0.0;
++    double   disk_write_mbps = 0.0;
++    bool     is_wsl          = false;
++};
++
++class llm_sysinfo_reader {
++public:
++    llm_sysinfo_reader();
++    llm_sysinfo_snapshot sample();
++private:
++    bool initialized_ = false;
++    bool is_wsl_      = false;
++    uint64_t prev_cpu_total_ = 0, prev_cpu_idle_ = 0;
++    std::string rapl_energy_path_, hwmon_temp_path_;
++    uint64_t prev_rapl_uj_ = 0;
++    int64_t  prev_time_us_ = 0;
++    double   rapl_limit_w_ = 0.0;
++    struct core_stat { uint64_t total = 0; uint64_t idle = 0; };
++    core_stat prev_cores_[256];
++    int32_t   core_count_ = 0;
++    uint64_t prev_pswpin_ = 0, prev_pswpout_ = 0, prev_pgmajfault_ = 0;
++    uint64_t prev_rd_sectors_ = 0, prev_wr_sectors_ = 0;
++    void detect_env_and_sensors();
++};
+diff --git a/examples/server/server-telemetry.h b/examples/server/server-telemetry.h
+new file mode 100644
+index 0000000..ebdadc3
+--- /dev/null
++++ b/examples/server/server-telemetry.h
+@@ -0,0 +1,170 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <ctime>
++#include <mutex>
++#include <string>
++#include <vector>
++
++// In-process lock-free telemetry shared between llama-server inference loop and embedded TUI.
++enum class llm_tui_state : int32_t {
++    IDLE       = 0,
++    READING    = 1,
++    GENERATING = 2,
++    QUEUED     = 3,
++    ERROR      = 4,
++};
++
++struct llm_recent_request {
++    std::string time_hhmmss;
++    std::string status;
++    int32_t prompt_tokens = 0;
++    int32_t reused_tokens = 0;
++    int32_t output_tokens = 0;
++    double  tps           = 0.0;
++    double  duration_s    = 0.0;
++    int32_t draft_accepted = 0;
++    int32_t draft_total    = 0;
++};
++
++struct llm_telemetry {
++    // Static config populated at startup
++    std::string endpoint_url = "http://127.0.0.1:8080";
++    std::string model_label  = "qwen4-a3b-cpu-only";
++    int32_t     n_ctx        = 49152;
++    int32_t     n_threads    = 14;
++    int32_t     mtp_n_max    = 0;
++    std::string log_path     = "/tmp/qwen4-server.log";
++
++    // Live model state
++    std::atomic<int32_t> state{static_cast<int32_t>(llm_tui_state::IDLE)};
++    std::atomic<bool>    loading{true};
++    std::atomic<int32_t> queued_requests{0};
++    std::atomic<int32_t> active_slot_task_id{-1};
++
++    // Current / most-recent active request metrics
++    std::atomic<int32_t> cur_prompt_tokens{0};
++    std::atomic<int32_t> cur_reused_tokens{0};
++    std::atomic<int32_t> cur_output_tokens{0};
++    std::atomic<int32_t> cur_max_tokens{0};
++    std::atomic<int64_t> cur_start_ms{0};
++    std::atomic<double>  cur_tps{0.0};
++    std::atomic<double>  prompt_tps{0.0};
++
++    // Last non-zero prompt/cache stats (persisted after request ends so Cache Hit % card stays informative)
++    std::atomic<int32_t> last_prompt_tokens{0};
++    std::atomic<int32_t> last_reused_tokens{0};
++
++    // KV Cache
++    std::atomic<int32_t>  kv_used_tokens{0};
++    std::atomic<int32_t>  kv_used_cells{0};
++    std::atomic<uint64_t> kv_alloc_bytes{0};
++
++    // Speculative / MTP stats (current/last request + lifetime cumulative)
++    std::atomic<int32_t>  draft_total{0};
++    std::atomic<int32_t>  draft_accepted{0};
++    std::atomic<uint64_t> cum_draft_total{0};
++    std::atomic<uint64_t> cum_draft_accepted{0};
++
++    // Cumulative prompt / cache / output totals
++    std::atomic<uint64_t> total_prompt_tokens{0};
++    std::atomic<uint64_t> total_reused_tokens{0};
++    std::atomic<uint64_t> total_output_tokens{0};
++    std::atomic<uint64_t> total_requests{0};
++
++    std::mutex history_mtx;
++    std::vector<llm_recent_request> recent_requests;
++    static constexpr size_t MAX_RECENT = 8;
++
++    static int64_t now_ms() {
++        using namespace std::chrono;
++        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
++    }
++
++    static std::string wall_time_hhmmss() {
++        std::time_t t = std::time(nullptr);
++        std::tm tm_buf{};
++#if defined(_WIN32)
++        localtime_s(&tm_buf, &t);
++#else
++        localtime_r(&t, &tm_buf);
++#endif
++        char buf[16];
++        std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
++        return std::string(buf);
++    }
++
++    void on_task_begin(int32_t task_id, int32_t max_tok) {
++        int32_t prev = active_slot_task_id.exchange(task_id, std::memory_order_relaxed);
++        if (prev != task_id) {
++            cur_start_ms.store(now_ms(), std::memory_order_relaxed);
++            cur_prompt_tokens.store(0, std::memory_order_relaxed);
++            cur_reused_tokens.store(0, std::memory_order_relaxed);
++            cur_output_tokens.store(0, std::memory_order_relaxed);
++            cur_max_tokens.store(max_tok > 0 ? max_tok : 0, std::memory_order_relaxed);
++            cur_tps.store(0.0, std::memory_order_relaxed);
++            draft_total.store(0, std::memory_order_relaxed);
++            draft_accepted.store(0, std::memory_order_relaxed);
++        }
++    }
++
++    void record_request_done(
++        const char * status,
++        int32_t prompt_tok,
++        int32_t reused_tok,
++        int32_t output_tok,
++        double  tps,
++        double  duration_s,
++        int32_t d_acc,
++        int32_t d_tot
++    ) {
++        const int32_t p_safe = prompt_tok > 0 ? prompt_tok : 0;
++        const int32_t r_safe = (reused_tok > 0) ? (reused_tok > p_safe ? p_safe : reused_tok) : 0;
++        const int32_t o_safe = output_tok > 0 ? output_tok : 0;
++
++        last_prompt_tokens.store(p_safe, std::memory_order_relaxed);
++        last_reused_tokens.store(r_safe, std::memory_order_relaxed);
++        if (d_tot > 0) {
++            draft_total.store(d_tot, std::memory_order_relaxed);
++            draft_accepted.store(d_acc > 0 ? d_acc : 0, std::memory_order_relaxed);
++            cum_draft_total.fetch_add(static_cast<uint64_t>(d_tot), std::memory_order_relaxed);
++            cum_draft_accepted.fetch_add(static_cast<uint64_t>(d_acc > 0 ? d_acc : 0), std::memory_order_relaxed);
++        }
++
++        total_prompt_tokens.fetch_add(static_cast<uint64_t>(p_safe), std::memory_order_relaxed);
++        total_reused_tokens.fetch_add(static_cast<uint64_t>(r_safe), std::memory_order_relaxed);
++        total_output_tokens.fetch_add(static_cast<uint64_t>(o_safe), std::memory_order_relaxed);
++        total_requests.fetch_add(1, std::memory_order_relaxed);
++
++        llm_recent_request req{
++            wall_time_hhmmss(),
++            status ? status : "Done",
++            p_safe,
++            r_safe,
++            o_safe,
++            tps,
++            duration_s,
++            d_acc > 0 ? d_acc : 0,
++            d_tot > 0 ? d_tot : 0
++        };
++
++        std::lock_guard<std::mutex> lock(history_mtx);
++        recent_requests.insert(recent_requests.begin(), std::move(req));
++        if (recent_requests.size() > MAX_RECENT) {
++            recent_requests.resize(MAX_RECENT);
++        }
++    }
++
++    std::vector<llm_recent_request> snapshot_recent() {
++        std::lock_guard<std::mutex> lock(history_mtx);
++        return recent_requests;
++    }
++};
++
++inline llm_telemetry & get_llm_telemetry() {
++    static llm_telemetry instance;
++    return instance;
++}
+diff --git a/examples/server/server-tui.cpp b/examples/server/server-tui.cpp
+new file mode 100644
+index 0000000..0303d5c
+--- /dev/null
++++ b/examples/server/server-tui.cpp
+@@ -0,0 +1,735 @@
++#include "server-tui.h"
++#include "server-telemetry.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iomanip>
++#include <sstream>
++
++#if defined(__linux__) || defined(__APPLE__)
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/wait.h>
++#include <termios.h>
++#include <unistd.h>
++#endif
++
++namespace {
++
++struct tui_theme {
++    const char * name;
++    const char * accent;
++    const char * ok;
++    const char * warn;
++    const char * err;
++    const char * dim;
++    const char * border;
++    const char * title;
++};
++
++constexpr tui_theme THEMES[] = {
++    { "Cyan",  "\033[38;5;51m",  "\033[38;5;48m",  "\033[38;5;220m", "\033[38;5;196m", "\033[38;5;244m", "\033[38;5;240m", "\033[1;37m" },
++    { "Green", "\033[38;5;82m",  "\033[38;5;46m",  "\033[38;5;214m", "\033[38;5;203m", "\033[38;5;242m", "\033[38;5;239m", "\033[1;38;5;120m" },
++    { "Amber", "\033[38;5;214m", "\033[38;5;114m", "\033[38;5;226m", "\033[38;5;196m", "\033[38;5;244m", "\033[38;5;240m", "\033[1;38;5;223m" },
++};
++constexpr const char * RST = "\033[0m";
++
++// Count visible terminal columns of a UTF-8 string (skipping ANSI CSI sequences).
++int utf8_cols(const std::string & s) {
++    int cols = 0;
++    size_t i = 0;
++    while (i < s.size()) {
++        unsigned char c = static_cast<unsigned char>(s[i]);
++        if (c == 0x1B && i + 1 < s.size() && s[i + 1] == '[') {
++            i += 2;
++            while (i < s.size() && (static_cast<unsigned char>(s[i]) < 0x40 || static_cast<unsigned char>(s[i]) > 0x7E)) {
++                ++i;
++            }
++            if (i < s.size()) ++i;
++            continue;
++        }
++        if ((c & 0x80) == 0) {
++            ++cols;
++            ++i;
++        } else if ((c & 0xE0) == 0xC0) {
++            ++cols;
++            i += 2;
++        } else if ((c & 0xF0) == 0xE0) {
++            ++cols;
++            i += 3;
++        } else if ((c & 0xF8) == 0xF0) {
++            cols += 2;
++            i += 4;
++        } else {
++            ++i;
++        }
++    }
++    return cols;
++}
++
++// Fit plain UTF-8 string (no ANSI codes inside) to exact visible column width (truncate or right-pad spaces).
++std::string fit_plain(const std::string & s, int target_cols) {
++    if (target_cols <= 0) return "";
++    std::string out;
++    out.reserve(static_cast<size_t>(target_cols) + 16);
++    int cols = 0;
++    size_t i = 0;
++    while (i < s.size() && cols < target_cols) {
++        unsigned char c = static_cast<unsigned char>(s[i]);
++        size_t len = 1;
++        int w = 1;
++        if ((c & 0x80) == 0)         { len = 1; w = 1; }
++        else if ((c & 0xE0) == 0xC0) { len = 2; w = 1; }
++        else if ((c & 0xF0) == 0xE0) { len = 3; w = 1; }
++        else if ((c & 0xF8) == 0xF0) { len = 4; w = 2; }
++        if (cols + w > target_cols || i + len > s.size()) break;
++        out.append(s, i, len);
++        cols += w;
++        i += len;
++    }
++    if (cols < target_cols) {
++        out.append(static_cast<size_t>(target_cols - cols), ' ');
++    }
++    return out;
++}
++
++// Pad an ANSI-colored string on the right to target_cols visible columns.
++std::string pad_ansi(const std::string & s, int target_cols) {
++    int c = utf8_cols(s);
++    if (c >= target_cols) return s;
++    return s + std::string(static_cast<size_t>(target_cols - c), ' ');
++}
++
++std::string hline(int n) {
++    std::string s;
++    s.reserve(static_cast<size_t>(std::max(0, n)) * 3);
++    for (int i = 0; i < n; ++i) s += "─";
++    return s;
++}
++
++std::string fmt_bar(double ratio, int w, const char * fill_c, const char * dim_c) {
++    if (w <= 0) return "";
++    ratio = std::max(0.0, std::min(1.0, ratio));
++    int filled = static_cast<int>(std::round(ratio * w));
++    std::string out = fill_c;
++    for (int i = 0; i < filled; ++i) out += "█";
++    out += dim_c;
++    for (int i = filled; i < w; ++i) out += "░";
++    return out + RST;
++}
++
++std::string fmt_spark(const std::deque<double> & vals, int w, const char * col) {
++    static const char * B[] = { "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
++    if (w <= 0) return "";
++    double mx = 1.0;
++    for (double v : vals) if (v > mx) mx = v;
++    std::string out = col;
++    int n = static_cast<int>(vals.size());
++    int used = std::min(w, n);
++    for (int i = n - used; i < n; ++i) {
++        double r = std::max(0.0, std::min(1.0, vals[static_cast<size_t>(i)] / mx));
++        out += B[static_cast<int>(std::round(r * 7.0))];
++    }
++    out += RST;
++    if (used < w) out += std::string(static_cast<size_t>(w - used), ' ');
++    return out;
++}
++
++std::string fmt_num(int64_t v) {
++    std::string s = std::to_string(v);
++    int insert_pos = static_cast<int>(s.length()) - 3;
++    while (insert_pos > (v < 0 ? 1 : 0)) {
++        s.insert(static_cast<size_t>(insert_pos), ",");
++        insert_pos -= 3;
++    }
++    return s;
++}
++
++std::string fmt_k(int32_t v) {
++    char buf[24];
++    if (v >= 1000) std::snprintf(buf, sizeof(buf), "%.1fK", v / 1000.0);
++    else           std::snprintf(buf, sizeof(buf), "%d", v);
++    return buf;
++}
++
++std::string fmt_gb(uint64_t b) {
++    char buf[24];
++    std::snprintf(buf, sizeof(buf), "%.1f GB", static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0));
++    return buf;
++}
++
++std::string fmt_dur(double sec) {
++    int s = static_cast<int>(sec);
++    char buf[24];
++    if (s >= 60) std::snprintf(buf, sizeof(buf), "%02dm %02ds", s / 60, s % 60);
++    else         std::snprintf(buf, sizeof(buf), "%.1f s", sec);
++    return buf;
++}
++
++const char * st_overview(llm_tui_state st) {
++    switch (st) {
++        case llm_tui_state::IDLE:       return "Idle · ready";
++        case llm_tui_state::READING:    return "Reading prompt";
++        case llm_tui_state::GENERATING: return "Generating a reply";
++        case llm_tui_state::QUEUED:     return "Queued";
++        case llm_tui_state::ERROR:      return "Error";
++    }
++    return "Idle";
++}
++
++const char * st_short(llm_tui_state st) {
++    switch (st) {
++        case llm_tui_state::IDLE:       return "Idle";
++        case llm_tui_state::READING:    return "Reading";
++        case llm_tui_state::GENERATING: return "Running";
++        case llm_tui_state::QUEUED:     return "Queued";
++        case llm_tui_state::ERROR:      return "Error";
++    }
++    return "Idle";
++}
++
++void open_browser_async(const std::string & url, bool is_wsl) {
++#if defined(__linux__) || defined(__APPLE__)
++    pid_t pid = fork();
++    if (pid == 0) {
++        int devnull = open("/dev/null", O_RDWR);
++        if (devnull >= 0) {
++            dup2(devnull, STDOUT_FILENO);
++            dup2(devnull, STDERR_FILENO);
++            close(devnull);
++        }
++        if (is_wsl) {
++            execlp("explorer.exe", "explorer.exe", url.c_str(), static_cast<char *>(nullptr));
++        }
++        execlp("xdg-open", "xdg-open", url.c_str(), static_cast<char *>(nullptr));
++        _exit(0);
++    }
++#else
++    (void) url;
++    (void) is_wsl;
++#endif
++}
++
++#if defined(__linux__) || defined(__APPLE__)
++struct termios g_orig_tio;
++bool g_tio_saved = false;
++
++void raw_on(int fd) {
++    if (fd < 0 || !isatty(fd)) return;
++    if (tcgetattr(fd, &g_orig_tio) == 0) {
++        g_tio_saved = true;
++        struct termios r = g_orig_tio;
++        r.c_lflag &= ~(ICANON | ECHO);
++        r.c_cc[VMIN]  = 0;
++        r.c_cc[VTIME] = 0;
++        tcsetattr(fd, TCSANOW, &r);
++    }
++}
++
++void raw_off(int fd) {
++    if (g_tio_saved && fd >= 0) {
++        tcsetattr(fd, TCSANOW, &g_orig_tio);
++        g_tio_saved = false;
++    }
++}
++#endif
++
++} // namespace
++
++server_tui::~server_tui() {
++    stop();
++}
++
++void server_tui::redirect_std_logs() {
++#if defined(__linux__) || defined(__APPLE__)
++    const std::string & p = get_llm_telemetry().log_path;
++    tty_fd_          = dup(STDOUT_FILENO);
++    saved_stdout_fd_ = dup(STDOUT_FILENO);
++    saved_stderr_fd_ = dup(STDERR_FILENO);
++    int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (fd >= 0) {
++        dup2(fd, STDOUT_FILENO);
++        dup2(fd, STDERR_FILENO);
++        close(fd);
++    }
++#endif
++}
++
++void server_tui::restore_std_logs() {
++#if defined(__linux__) || defined(__APPLE__)
++    if (saved_stdout_fd_ >= 0) { dup2(saved_stdout_fd_, STDOUT_FILENO); close(saved_stdout_fd_); saved_stdout_fd_ = -1; }
++    if (saved_stderr_fd_ >= 0) { dup2(saved_stderr_fd_, STDERR_FILENO); close(saved_stderr_fd_); saved_stderr_fd_ = -1; }
++    if (tty_fd_ >= 0)          { close(tty_fd_); tty_fd_ = -1; }
++#endif
++}
++
++void server_tui::start(std::function<void()> on_quit) {
++    if (running_.exchange(true)) return;
++    on_quit_ = std::move(on_quit);
++    redirect_std_logs();
++    thread_ = std::thread([this]() { run_loop(); });
++}
++
++void server_tui::stop() {
++    if (!running_.exchange(false)) return;
++    if (thread_.joinable()) thread_.join();
++    restore_std_logs();
++}
++
++void server_tui::handle_keys() {
++#if defined(__linux__) || defined(__APPLE__)
++    while (waitpid(-1, nullptr, WNOHANG) > 0) {}
++
++    char ch = 0;
++    while (read(STDIN_FILENO, &ch, 1) > 0) {
++        if (ch == 'q' || ch == 'Q' || ch == 0x03) {
++            quit_requested_.store(true);
++            running_.store(false);
++            return;
++        } else if (ch == ' ') {
++            frozen_.store(!frozen_.load());
++            force_refresh_.store(true);
++        } else if (ch == 'r' || ch == 'R') {
++            force_refresh_.store(true);
++        } else if (ch == 't' || ch == 'T') {
++            theme_idx_.store((theme_idx_.load() + 1) % 3);
++            force_refresh_.store(true);
++        } else if (ch == '?') {
++            show_help_.store(!show_help_.load());
++            force_refresh_.store(true);
++        } else if (ch == 'b' || ch == 'B') {
++            bool is_wsl = false;
++            std::ifstream vf("/proc/version");
++            std::string vl;
++            if (std::getline(vf, vl) && (vl.find("microsoft") != std::string::npos || vl.find("WSL") != std::string::npos)) {
++                is_wsl = true;
++            }
++            open_browser_async(get_llm_telemetry().endpoint_url, is_wsl);
++        }
++    }
++#endif
++}
++
++std::string server_tui::render_frame(
++    const llm_sysinfo_snapshot & si,
++    int cols,
++    int theme_idx,
++    bool frozen,
++    bool show_help,
++    std::deque<double> & tps_hist,
++    std::deque<double> & disk_hist
++) {
++    auto & tel = get_llm_telemetry();
++    const auto th = THEMES[std::abs(theme_idx) % 3];
++    const auto st = static_cast<llm_tui_state>(tel.state.load(std::memory_order_relaxed));
++    const bool is_loading = tel.loading.load(std::memory_order_relaxed);
++
++    const double  cur_tps    = tel.cur_tps.load(std::memory_order_relaxed);
++    const double  p_tps      = tel.prompt_tps.load(std::memory_order_relaxed);
++    const int32_t out_tok    = tel.cur_output_tokens.load(std::memory_order_relaxed);
++    const int32_t max_tok    = tel.cur_max_tokens.load(std::memory_order_relaxed);
++    const int32_t prompt_tok = tel.cur_prompt_tokens.load(std::memory_order_relaxed);
++    const int32_t reused_tok = tel.cur_reused_tokens.load(std::memory_order_relaxed);
++    const int32_t kv_used    = tel.kv_used_tokens.load(std::memory_order_relaxed);
++    const int32_t n_ctx      = std::max(1, tel.n_ctx);
++    const double  pct_gen    = (max_tok > 0) ? std::min(100.0, 100.0 * out_tok / max_tok) : 0.0;
++
++    // Outer frame dimensions (115 inner cols = 117 total cols matches mockup nicely)
++    const int inner = std::max(92, std::min(cols - 2, 115));
++    const int total_cw = inner - 5; // 1 left + 3 gaps + 1 right = 5
++    const int base_cw  = total_cw / 4;
++    const int rem_cw   = total_cw % 4;
++    const int cws[4]   = {
++        base_cw + (rem_cw > 0 ? 1 : 0),
++        base_cw + (rem_cw > 1 ? 1 : 0),
++        base_cw + (rem_cw > 2 ? 1 : 0),
++        base_cw
++    };
++
++    auto frame_line = [&](const std::string & content) {
++        return std::string(th.border) + "│" + RST + pad_ansi(content, inner) + th.border + "│" + RST + "\033[K\n";
++    };
++    auto empty_line = [&]() {
++        return std::string(th.border) + "│" + RST + std::string(static_cast<size_t>(inner), ' ') + th.border + "│" + RST + "\033[K\n";
++    };
++
++    std::ostringstream os;
++    os << "\033[H";
++
++    // 1. Top Title
++    os << th.border << "┌" << hline(inner) << "┐" << RST << "\033[K\n";
++    {
++        const std::string title = "LLM Monitor (CPU)";
++        const int pl = std::max(0, (inner - static_cast<int>(title.size())) / 2);
++        os << frame_line(std::string(static_cast<size_t>(pl), ' ') + th.title + title + RST);
++    }
++    os << th.border << "├" << hline(inner) << "┤" << RST << "\033[K\n";
++
++    // 2. Overview Bar
++    {
++        const std::string badge = frozen ? "[FROZEN]" : (is_loading ? "[LOAD]" : "[LIVE]");
++        const char * badge_col  = frozen ? th.warn : (is_loading ? th.warn : th.ok);
++        std::string short_lbl = tel.model_label;
++        if (utf8_cols(short_lbl) > 17) {
++            short_lbl = fit_plain(short_lbl, 17);
++        }
++        const std::string mdl = short_lbl + " " + fmt_k(n_ctx);
++        char status_buf[96];
++        if (is_loading) {
++            std::snprintf(status_buf, sizeof(status_buf), "● Loading model weights...");
++        } else if (st == llm_tui_state::GENERATING && max_tok > 0) {
++            std::snprintf(status_buf, sizeof(status_buf), "● %s · %.0f%%", st_overview(st), pct_gen);
++        } else {
++            std::snprintf(status_buf, sizeof(status_buf), "● %s", st_overview(st));
++        }
++
++        std::string left = std::string(" ") + th.title + "LLM Overview" + RST + "   "
++                         + th.accent + fit_plain(tel.endpoint_url, 23) + RST + "  "
++                         + fit_plain(mdl, 24) + "  "
++                         + (st == llm_tui_state::GENERATING ? th.ok : th.accent) + status_buf + RST;
++        int used = utf8_cols(left);
++        int bcols = static_cast<int>(badge.size()) + 2;
++        int gap = std::max(1, inner - used - bcols);
++        os << frame_line(left + std::string(static_cast<size_t>(gap), ' ') + badge_col + badge + RST + " ");
++    }
++    os << th.border << "├" << hline(inner) << "┤" << RST << "\033[K\n";
++
++    // 3. Model State Pills + Progress Bar
++    {
++        const char * names[] = { "Idle", "Reading", "Generating", "Queued", "Error" };
++        std::string pills = std::string(" ") + th.dim + "Model state" + RST + "   ";
++        for (int i = 0; i < 5; ++i) {
++            if (!is_loading && static_cast<int>(st) == i) {
++                pills += std::string(th.ok) + "[" + names[i] + "]" + RST + "   ";
++            } else {
++                pills += std::string(th.dim) + names[i] + RST + "   ";
++            }
++        }
++        char prog[80];
++        std::snprintf(prog, sizeof(prog), "%s / %s tokens · %.0f%% ",
++                      fmt_num(out_tok).c_str(), fmt_num(max_tok).c_str(), pct_gen);
++        int gap = std::max(1, inner - utf8_cols(pills) - utf8_cols(prog));
++        os << frame_line(pills + std::string(static_cast<size_t>(gap), ' ') + th.title + prog + RST);
++        os << frame_line(" " + fmt_bar(pct_gen / 100.0, inner - 2, th.ok, th.dim) + " ");
++    }
++    os << empty_line();
++
++    // Helper for 4-card rows inside the outer border (flush left & right margins)
++    const int bws[4] = {
++        std::max(12, cws[0] - 4),
++        std::max(12, cws[1] - 4),
++        std::max(12, cws[2] - 4),
++        std::max(12, cws[3] - 4)
++    };
++    auto render_4cards = [&](
++        const char * t0, const std::string & v0, const std::string & s0, const std::string & b0,
++        const char * t1, const std::string & v1, const std::string & s1, const std::string & b1,
++        const char * t2, const std::string & v2, const std::string & s2, const std::string & b2,
++        const char * t3, const std::string & v3, const std::string & s3, const std::string & b3
++    ) {
++        auto ctop = [&](int w, const char * t) {
++            std::string lbl = std::string("─ ") + t + " ";
++            int rem = std::max(1, w - 2 - utf8_cols(lbl));
++            return std::string(th.border) + "┌" + lbl + hline(rem) + "┐" + RST;
++        };
++        auto cmid = [&](int w, const std::string & txt, const char * col) {
++            return std::string(th.border) + "│ " + RST + col + fit_plain(txt, w - 4) + RST + th.border + " │" + RST;
++        };
++        auto cbar = [&](int w, const std::string & bar_ansi) {
++            return std::string(th.border) + "│ " + RST + pad_ansi(bar_ansi, w - 4) + th.border + " │" + RST;
++        };
++        auto cbot = [&](int w) {
++            return std::string(th.border) + "└" + hline(w - 2) + "┘" + RST;
++        };
++
++        os << frame_line(" " + ctop(cws[0], t0) + " " + ctop(cws[1], t1) + " " + ctop(cws[2], t2) + " " + ctop(cws[3], t3) + " ");
++        os << frame_line(" " + cmid(cws[0], v0, th.title) + " " + cmid(cws[1], v1, th.title) + " " + cmid(cws[2], v2, th.title) + " " + cmid(cws[3], v3, th.title) + " ");
++        os << frame_line(" " + cmid(cws[0], s0, th.dim)   + " " + cmid(cws[1], s1, th.dim)   + " " + cmid(cws[2], s2, th.dim)   + " " + cmid(cws[3], s3, th.dim)   + " ");
++        os << frame_line(" " + cbar(cws[0], b0)           + " " + cbar(cws[1], b1)           + " " + cbar(cws[2], b2)           + " " + cbar(cws[3], b3)           + " ");
++        os << frame_line(" " + cbot(cws[0])               + " " + cbot(cws[1])               + " " + cbot(cws[2])               + " " + cbot(cws[3])               + " ");
++    };
++
++    // 4. Row 1: Speed | CPU Load | (CPU Power OR MTP Accept %) | (CPU Temp OR Cache Hit %)
++    char buf_v0[48], buf_s0[48], buf_v1[48], buf_s1[48], buf_v2[48], buf_s2[48], buf_v3[48], buf_s3[48];
++    std::snprintf(buf_v0, sizeof(buf_v0), "%.1f tok/s", cur_tps);
++    if (p_tps > 0.0) std::snprintf(buf_s0, sizeof(buf_s0), "now · prefill %.1f t/s", p_tps);
++    else             std::snprintf(buf_s0, sizeof(buf_s0), "now");
++
++    std::snprintf(buf_v1, sizeof(buf_v1), "%.0f %%", si.cpu_total_pct);
++    std::snprintf(buf_s1, sizeof(buf_s1), "%d cores · %d threads", std::max(1, si.total_threads / 2), si.total_threads);
++
++    const char * card2_title = si.has_power ? "CPU Power" : "MTP Accept %";
++    double card2_ratio = 0.0;
++    const char * card2_col = th.accent;
++    if (si.has_power) {
++        std::snprintf(buf_v2, sizeof(buf_v2), "%.0f W", si.cpu_power_w);
++        std::snprintf(buf_s2, sizeof(buf_s2), "of %.0f W limit", si.cpu_power_limit_w);
++        card2_ratio = si.cpu_power_limit_w > 0 ? si.cpu_power_w / si.cpu_power_limit_w : 0.0;
++    } else {
++        const int32_t dt = tel.draft_total.load(std::memory_order_relaxed);
++        const int32_t da = tel.draft_accepted.load(std::memory_order_relaxed);
++        const uint64_t cdt = tel.cum_draft_total.load(std::memory_order_relaxed);
++        const uint64_t cda = tel.cum_draft_accepted.load(std::memory_order_relaxed);
++        double acc_pct = 0.0;
++        if (dt > 0) {
++            acc_pct = 100.0 * da / dt;
++            std::snprintf(buf_s2, sizeof(buf_s2), "%s / %s drafts (m=%d)", fmt_num(da).c_str(), fmt_num(dt).c_str(), tel.mtp_n_max);
++        } else if (cdt > 0) {
++            acc_pct = 100.0 * static_cast<double>(cda) / static_cast<double>(cdt);
++            std::snprintf(buf_s2, sizeof(buf_s2), "%s / %s total (m=%d)", fmt_num(static_cast<int64_t>(cda)).c_str(), fmt_num(static_cast<int64_t>(cdt)).c_str(), tel.mtp_n_max);
++        } else {
++            std::snprintf(buf_s2, sizeof(buf_s2), "0 / 0 drafts (n_max=%d)", tel.mtp_n_max);
++        }
++        std::snprintf(buf_v2, sizeof(buf_v2), "%.1f %%", acc_pct);
++        card2_ratio = acc_pct / 100.0;
++        card2_col = acc_pct >= 60.0 ? th.ok : th.accent;
++    }
++
++    const char * card3_title = si.has_temp ? "CPU Temp" : "Cache Hit %";
++    double card3_ratio = 0.0;
++    const char * card3_col = th.ok;
++    if (si.has_temp) {
++        std::snprintf(buf_v3, sizeof(buf_v3), "%.0f °C", si.cpu_temp_c);
++        std::snprintf(buf_s3, sizeof(buf_s3), "Package / TjMax");
++        card3_ratio = si.cpu_temp_c / 100.0;
++        card3_col = si.cpu_temp_c > 85.0 ? th.err : th.ok;
++    } else {
++        const int32_t lp = tel.last_prompt_tokens.load(std::memory_order_relaxed);
++        const int32_t lr = tel.last_reused_tokens.load(std::memory_order_relaxed);
++        const uint64_t tp = tel.total_prompt_tokens.load(std::memory_order_relaxed);
++        const uint64_t tr = tel.total_reused_tokens.load(std::memory_order_relaxed);
++        double hit_pct = 0.0;
++        if (lp > 0) {
++            hit_pct = 100.0 * lr / lp;
++            std::snprintf(buf_s3, sizeof(buf_s3), "%s / %s reused", fmt_num(lr).c_str(), fmt_num(lp).c_str());
++        } else if (tp > 0) {
++            hit_pct = 100.0 * static_cast<double>(tr) / static_cast<double>(tp);
++            std::snprintf(buf_s3, sizeof(buf_s3), "%s / %s total", fmt_num(static_cast<int64_t>(tr)).c_str(), fmt_num(static_cast<int64_t>(tp)).c_str());
++        } else {
++            std::snprintf(buf_s3, sizeof(buf_s3), "0 / 0 prompt tokens");
++        }
++        std::snprintf(buf_v3, sizeof(buf_v3), "%.1f %%", hit_pct);
++        card3_ratio = hit_pct / 100.0;
++        card3_col = hit_pct >= 50.0 ? th.ok : th.accent;
++    }
++
++    render_4cards(
++        "Speed",     buf_v0, buf_s0, fmt_spark(tps_hist, bws[0], th.accent),
++        "CPU Load",  buf_v1, buf_s1, fmt_bar(si.cpu_total_pct / 100.0, bws[1], si.cpu_total_pct > 92.0 ? th.warn : th.ok, th.dim),
++        card2_title, buf_v2, buf_s2, fmt_bar(card2_ratio, bws[2], card2_col, th.dim),
++        card3_title, buf_v3, buf_s3, fmt_bar(card3_ratio, bws[3], card3_col, th.dim)
++    );
++    os << empty_line();
++
++    // 5. Row 2: System RAM | KV Cache (Context) | Swap / Pagefile | Disk I/O
++    const double ram_r = si.ram_total_b > 0 ? static_cast<double>(si.ram_used_b) / static_cast<double>(si.ram_total_b) : 0.0;
++    const double kv_r  = static_cast<double>(kv_used) / static_cast<double>(n_ctx);
++    const double swp_r = si.swap_total_b > 0 ? static_cast<double>(si.swap_used_b) / static_cast<double>(si.swap_total_b) : 0.0;
++
++    std::snprintf(buf_v0, sizeof(buf_v0), "%s / %s", fmt_gb(si.ram_used_b).c_str(), fmt_gb(si.ram_total_b).c_str());
++    std::snprintf(buf_s0, sizeof(buf_s0), "%.0f%% used · %s free", ram_r * 100.0, fmt_gb(si.ram_free_b).c_str());
++
++    std::snprintf(buf_v1, sizeof(buf_v1), "%s / %s (%.0f%%)", fmt_k(kv_used).c_str(), fmt_k(n_ctx).c_str(), kv_r * 100.0);
++    std::snprintf(buf_s1, sizeof(buf_s1), "%s allocated", fmt_gb(tel.kv_alloc_bytes.load(std::memory_order_relaxed)).c_str());
++
++    const double swp_rate = si.swap_in_mbps + si.swap_out_mbps;
++    std::snprintf(buf_v2, sizeof(buf_v2), "%.1f MB/s (%s)", swp_rate, (swp_rate < 0.1 && si.swap_used_b < (64ULL << 20)) ? "Safe" : "Active");
++    std::snprintf(buf_s2, sizeof(buf_s2), "MajFlt:+%llu · %s", static_cast<unsigned long long>(si.pgmajfault_delta), fmt_gb(si.swap_used_b).c_str());
++
++    std::snprintf(buf_v3, sizeof(buf_v3), "Read:  %.1f MB/s", si.disk_read_mbps);
++    std::snprintf(buf_s3, sizeof(buf_s3), "Write: %.1f MB/s", si.disk_write_mbps);
++
++    render_4cards(
++        "System RAM",         buf_v0, buf_s0, fmt_bar(ram_r, bws[0], ram_r > 0.90 ? th.err : th.ok, th.dim),
++        "KV Cache (Context)", buf_v1, buf_s1, fmt_bar(kv_r,  bws[1], th.accent, th.dim),
++        "Swap / Pagefile",    buf_v2, buf_s2, fmt_bar(swp_r, bws[2], swp_r > 0.10 ? th.warn : th.dim, th.dim),
++        "Disk I/O",           buf_v3, buf_s3, fmt_spark(disk_hist, bws[3], th.accent)
++    );
++    os << empty_line();
++
++    // 6. Row 3: 2-Column Panel — Left: Context fill | Right: Current Request / Queue & Recent Requests
++    const int lw = std::max(34, (inner - 4) * 38 / 100);
++    const int rw = inner - 4 - lw;
++    const int l_in = lw - 4;
++    const int r_in = rw - 4;
++
++    auto box_top = [&](int w, const char * title) {
++        std::string lbl = std::string("─ ") + title + " ";
++        int rem = std::max(1, w - 2 - utf8_cols(lbl));
++        return std::string(th.border) + "┌" + lbl + hline(rem) + "┐" + RST;
++    };
++    auto box_row = [&](int in_w, const std::string & ansi_content) {
++        return std::string(th.border) + "│ " + RST + pad_ansi(ansi_content, in_w) + th.border + " │" + RST;
++    };
++    auto box_div = [&](int w) {
++        return std::string(th.border) + "├" + hline(w - 2) + "┤" + RST;
++    };
++    auto box_bot = [&](int w) {
++        return std::string(th.border) + "└" + hline(w - 2) + "┘" + RST;
++    };
++
++    std::string l_rows[7];
++    {
++        char c0[64], c3[64], c4[64], c5[64], c6[64];
++        std::snprintf(c0, sizeof(c0), "%s / %s   %.0f%%", fmt_k(kv_used).c_str(), fmt_k(n_ctx).c_str(), kv_r * 100.0);
++        std::snprintf(c3, sizeof(c3), "System RAM Cache: %s", fmt_gb(si.ram_cache_b).c_str());
++        std::snprintf(c4, sizeof(c4), "CPU Threads Active: %d / %d", si.active_threads, si.total_threads);
++        const uint64_t tot_reqs = tel.total_requests.load(std::memory_order_relaxed);
++        const uint64_t tot_out  = tel.total_output_tokens.load(std::memory_order_relaxed);
++        const uint64_t cdt      = tel.cum_draft_total.load(std::memory_order_relaxed);
++        const uint64_t cda      = tel.cum_draft_accepted.load(std::memory_order_relaxed);
++        const double cum_mtp    = cdt > 0 ? (100.0 * static_cast<double>(cda) / static_cast<double>(cdt)) : 0.0;
++        std::snprintf(c5, sizeof(c5), "Lifetime MTP Accept: %.1f%%", cum_mtp);
++        std::snprintf(c6, sizeof(c6), "Completed: %llu reqs · %s tok",
++                      static_cast<unsigned long long>(tot_reqs), fmt_num(static_cast<int64_t>(tot_out)).c_str());
++
++        l_rows[0] = std::string(th.title) + fit_plain(c0, l_in) + RST;
++        l_rows[1] = fmt_bar(kv_r, l_in, th.accent, th.dim);
++        l_rows[2] = "";
++        l_rows[3] = fit_plain(c3, l_in);
++        l_rows[4] = fit_plain(c4, l_in);
++        l_rows[5] = std::string(th.dim) + fit_plain(c5, l_in) + RST;
++        l_rows[6] = std::string(th.dim) + fit_plain(c6, l_in) + RST;
++    }
++
++    std::string r_rows[7];
++    {
++        char hdr[128], cur[128], ptxt[64];
++        std::snprintf(hdr, sizeof(hdr), "%-9s %-10s %-10s %-8s %-7s %s",
++                      "STATUS", "PROMPT", "REUSED", "OUTPUT", "TPS", "DURATION");
++        r_rows[0] = std::string(th.dim) + fit_plain(hdr, r_in) + RST;
++
++        const int64_t ts = tel.cur_start_ms.load(std::memory_order_relaxed);
++        const bool active_req = !is_loading && (st == llm_tui_state::READING || st == llm_tui_state::GENERATING || st == llm_tui_state::QUEUED);
++        const double dur = (active_req && ts > 0) ? std::max(0.0, (llm_telemetry::now_ms() - ts) / 1000.0) : 0.0;
++
++        if (active_req) {
++            std::snprintf(cur, sizeof(cur), "%-9s %-10s %-10s %-8s %-7.1f %s",
++                          st_short(st),
++                          fmt_num(prompt_tok).c_str(),
++                          fmt_num(reused_tok).c_str(),
++                          fmt_num(out_tok).c_str(),
++                          cur_tps,
++                          fmt_dur(dur).c_str());
++            r_rows[1] = std::string(th.ok) + fit_plain(cur, r_in) + RST;
++            std::snprintf(ptxt, sizeof(ptxt), "  %.0f%% done", pct_gen);
++        } else {
++            std::snprintf(cur, sizeof(cur), "%-9s %-10s %-10s %-8s %-7s %s",
++                          is_loading ? "Loading" : "Idle", "-", "-", "-", "0.0", "0.0 s");
++            r_rows[1] = std::string(th.dim) + fit_plain(cur, r_in) + RST;
++            std::snprintf(ptxt, sizeof(ptxt), is_loading ? "  loading shards..." : "  waiting");
++        }
++        const int pbar_w = std::max(10, r_in - utf8_cols(ptxt));
++        r_rows[2] = fmt_bar(active_req ? pct_gen / 100.0 : 0.0, pbar_w, th.ok, th.dim) + th.dim + ptxt + RST;
++
++        r_rows[4] = std::string(th.title) + fit_plain("Recent Requests (History)", r_in) + RST;
++        const auto rec = tel.snapshot_recent();
++        for (int idx = 0; idx < 2; ++idx) {
++            if (static_cast<size_t>(idx) < rec.size()) {
++                const auto & rq = rec[static_cast<size_t>(idx)];
++                char rline[160];
++                std::snprintf(rline, sizeof(rline), "%s  %-5s %8s %8s %7s  %5.1f  %s",
++                              rq.time_hhmmss.c_str(),
++                              rq.status.c_str(),
++                              fmt_num(rq.prompt_tokens).c_str(),
++                              fmt_num(rq.reused_tokens).c_str(),
++                              fmt_num(rq.output_tokens).c_str(),
++                              rq.tps,
++                              fmt_dur(rq.duration_s).c_str());
++                r_rows[5 + idx] = fit_plain(rline, r_in);
++            } else {
++                r_rows[5 + idx] = std::string(th.dim) + fit_plain("  -- no completed requests yet --", r_in) + RST;
++            }
++        }
++    }
++
++    os << frame_line(" " + box_top(lw, "Context fill") + "  " + box_top(rw, "Current Request / Queue (Single User)") + " ");
++    for (int i = 0; i < 7; ++i) {
++        std::string left_part  = box_row(l_in, l_rows[i]);
++        std::string right_part = (i == 3) ? box_div(rw) : box_row(r_in, r_rows[i]);
++        os << frame_line(" " + left_part + "  " + right_part + " ");
++    }
++    os << frame_line(" " + box_bot(lw) + "  " + box_bot(rw) + " ");
++
++    if (show_help) {
++        os << frame_line(std::string(" ") + th.warn + "Server log redirected to: " + tel.log_path + " | Theme: " + th.name + RST);
++    } else {
++        os << empty_line();
++    }
++    {
++        std::string keys = std::string(" ") + th.title + "Space" + RST + th.dim + " freeze   "
++                         + th.title + "r" + RST + th.dim + " refresh   "
++                         + th.title + "t" + RST + th.dim + " theme (" + th.name + ")   "
++                         + th.title + "b" + RST + th.dim + " open in browser   "
++                         + th.title + "?" + RST + th.dim + " help   "
++                         + th.title + "q" + RST + th.dim + " quit" + RST;
++        os << frame_line(keys);
++    }
++    os << th.border << "└" << hline(inner) << "┘" << RST << "\033[K\n";
++
++    return os.str();
++}
++
++void server_tui::run_loop() {
++#if defined(__linux__) || defined(__APPLE__)
++    raw_on(STDIN_FILENO);
++    const int out_fd = tty_fd_ >= 0 ? tty_fd_ : STDOUT_FILENO;
++    auto write_all = [out_fd](const std::string & s) {
++        size_t off = 0;
++        while (off < s.size()) {
++            ssize_t n = write(out_fd, s.data() + off, s.size() - off);
++            if (n <= 0) break;
++            off += static_cast<size_t>(n);
++        }
++    };
++    write_all("\033[?1049h\033[?25l\033[2J");
++
++    llm_sysinfo_reader sys;
++    llm_sysinfo_snapshot last_si = sys.sample();
++    std::deque<double> tps_hist, disk_hist;
++    constexpr size_t HMAX = 26;
++
++    while (running_.load()) {
++        handle_keys();
++        if (!running_.load()) break;
++
++        const bool do_force = force_refresh_.exchange(false);
++        if (!frozen_.load() || do_force) {
++            if (!frozen_.load()) {
++                last_si = sys.sample();
++                const double cur_tps = get_llm_telemetry().cur_tps.load(std::memory_order_relaxed);
++                tps_hist.push_back(cur_tps);
++                if (tps_hist.size() > HMAX) tps_hist.pop_front();
++                disk_hist.push_back(last_si.disk_read_mbps + last_si.disk_write_mbps);
++                if (disk_hist.size() > HMAX) disk_hist.pop_front();
++            }
++
++            struct winsize ws{};
++            int cols = 117;
++            if (ioctl(out_fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 94) {
++                cols = ws.ws_col;
++            }
++            const std::string frame = render_frame(
++                last_si, cols, theme_idx_.load(), frozen_.load(), show_help_.load(), tps_hist, disk_hist
++            );
++            write_all(frame);
++        }
++
++        for (int step = 0; step < 5 && running_.load() && !force_refresh_.load(); ++step) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            handle_keys();
++        }
++    }
++
++    write_all("\033[?25h\033[?1049l");
++    raw_off(STDIN_FILENO);
++    if (quit_requested_.load() && on_quit_) {
++        on_quit_();
++    }
++#endif
++}
+diff --git a/examples/server/server-tui.h b/examples/server/server-tui.h
+new file mode 100644
+index 0000000..b748a95
+--- /dev/null
++++ b/examples/server/server-tui.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include "server-sysinfo.h"
++#include <atomic>
++#include <deque>
++#include <functional>
++#include <string>
++#include <thread>
++
++class server_tui {
++public:
++    server_tui() = default;
++    ~server_tui();
++
++    void start(std::function<void()> on_quit);
++    void stop();
++    bool is_running() const { return running_.load(); }
++
++    // Pure frame renderer (exposed for deterministic layout testing as well as live loop)
++    static std::string render_frame(
++        const llm_sysinfo_snapshot & si,
++        int cols,
++        int theme_idx,
++        bool frozen,
++        bool show_help,
++        std::deque<double> & tps_hist,
++        std::deque<double> & disk_hist
++    );
++
++private:
++    std::atomic<bool>     running_{false};
++    std::atomic<bool>     quit_requested_{false};
++    std::atomic<bool>     frozen_{false};
++    std::atomic<bool>     force_refresh_{false};
++    std::atomic<bool>     show_help_{false};
++    std::atomic<int>      theme_idx_{0};
++    std::function<void()> on_quit_;
++    std::thread           thread_;
++
++    int saved_stdout_fd_ = -1;
++    int saved_stderr_fd_ = -1;
++    int tty_fd_          = -1;
++
++    void run_loop();
++    void handle_keys();
++    void redirect_std_logs();
++    void restore_std_logs();
++};
+diff --git a/examples/server/server.cpp b/examples/server/server.cpp
+index 354e721..0464290 100755
+--- a/examples/server/server.cpp
++++ b/examples/server/server.cpp
+@@ -1,5 +1,7 @@
+ #pragma warning(disable : 4996)
+ #include "server-context.h"
++#include "server-telemetry.h"
++#include "server-tui.h"
+ #include "server-common.h"
+ #include "server-chat.h"
+ #include "server-cors-proxy.h"
+@@ -506,13 +508,25 @@ static std::string render_memory_metrics(const json & memory_data) {
+ }
+ 
+ int main(int argc, char ** argv) {
++    bool enable_tui = false;
++    std::vector<char *> filtered_argv;
++    filtered_argv.reserve(argc);
++    for (int i = 0; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--tui") == 0) {
++            enable_tui = true;
++        } else {
++            filtered_argv.push_back(argv[i]);
++        }
++    }
++    int f_argc = static_cast<int>(filtered_argv.size());
++    char ** f_argv = filtered_argv.data();
+ #if SERVER_VERBOSE != 1
+     log_disable();
+ #endif
+     // own arguments required by this example
+     gpt_params params;
+ 
+-    if (!gpt_params_parse(argc, argv, params)) {
++    if (!gpt_params_parse(f_argc, f_argv, params)) {
+         gpt_params_print_usage(argc, argv, params);
+         return 1;
+     }
+@@ -584,6 +598,26 @@ int main(int argc, char ** argv) {
+ #endif
+ 
+     std::atomic<server_state> state{SERVER_STATE_LOADING_MODEL};
++    server_tui tui;
++    if (enable_tui) {
++        auto & tel = get_llm_telemetry();
++        tel.endpoint_url = "http://" + params.hostname + ":" + std::to_string(params.port);
++        tel.n_ctx = params.n_ctx;
++        tel.n_threads = params.n_threads;
++        tel.loading.store(true);
++        size_t sl = params.model_alias.find_last_of("/\\");
++        tel.model_label = (sl != std::string::npos) ? params.model_alias.substr(sl + 1) : params.model_alias;
++        if (tel.model_label.size() > 22) tel.model_label = tel.model_label.substr(0, 22);
++        tui.start([&]() {
++            if (svr) svr->stop();
++            ctx_server.queue_tasks.terminate();
++            std::thread([]() {
++                std::this_thread::sleep_for(std::chrono::milliseconds(250));
++                std::fflush(nullptr);
++                _exit(0);
++            }).detach();
++        });
++    }
+ 
+     svr->set_default_headers({{"Server", "ik_llama.cpp"}});
+ 
+@@ -2410,6 +2444,7 @@ int main(int argc, char ** argv) {
+ 
+     LOG_INFO("HTTP server listening", log_data);
+ 
++    get_llm_telemetry().loading.store(false);
+     // run the HTTP server in a thread - see comment below
+     std::thread t([&]() {
+         if (!svr->listen_after_bind()) {
+@@ -2458,6 +2493,7 @@ int main(int argc, char ** argv) {
+     svr->stop();
+     t.join();
+ 
++    tui.stop();
+     llama_backend_free();
+ 
+     return 0;
+-- 
+2.43.0
+
