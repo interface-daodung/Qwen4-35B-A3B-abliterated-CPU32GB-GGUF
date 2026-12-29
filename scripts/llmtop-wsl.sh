@@ -2,10 +2,73 @@
 set -euo pipefail
 
 LAUNCHER="$HOME/run-qwen4.sh"
+BIN="$HOME/ik_llama_qwen4/build/bin/llama-server"
 if [[ ! -x "$LAUNCHER" ]]; then
   echo "[LỖI] Chưa tìm thấy $LAUNCHER. Hãy chạy 'make setup' trước." >&2
   exit 1
 fi
+
+# Xác định cổng đích từ PORT env hoặc cờ --port
+detect_port() {
+  local p="${PORT:-8080}"
+  local prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--port" ]]; then
+      p="$arg"
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      --port) prev="--port" ;;
+      --port=*) p="${arg#--port=}" ;;
+    esac
+  done
+  printf '%s' "$p"
+}
+
+server_alive_on_port() {
+  local port="$1"
+  local shm="/dev/shm/llmtop_${port}.shm"
+  if [[ -r "$shm" ]] && command -v python3 >/dev/null 2>&1; then
+    if python3 - "$shm" <<'PY' >/dev/null 2>&1
+import os, struct, sys
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(32)
+if len(hdr) < 28:
+    sys.exit(1)
+magic, ver, seq, hb, pid = struct.unpack("<IIQq i", hdr[:28])
+if magic != 0x4C4C4D54 or ver != 1 or pid <= 0:
+    sys.exit(1)
+os.kill(pid, 0)
+PY
+    then
+      return 0
+    fi
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS --max-time 0.4 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+attach_tui() {
+  local port="$1"
+  local shm="/dev/shm/llmtop_${port}.shm"
+  if [[ ! -x "$BIN" ]]; then
+    echo "[LỖI] Không tìm thấy binary: $BIN" >&2
+    exit 1
+  fi
+  if [[ ! -r "$shm" ]]; then
+    echo "[CẢNH BÁO] Server đang chạy trên cổng ${port} nhưng chưa có telemetry shared memory ($shm)." >&2
+    echo "           Không khởi tạo thêm server mới để tránh xung đột cổng / tràn RAM." >&2
+    echo "           Nếu đó là server cũ, hãy khởi động lại bằng bản mới để hỗ trợ gắn thêm TUI." >&2
+    exit 1
+  fi
+  echo "[llmtop] Phát hiện server đang chạy trên cổng ${port} -> mở thêm cửa sổ TUI (bấm 'q' chỉ đóng cửa sổ này, không tắt server)..."
+  exec "$BIN" --tui-attach "$port"
+}
 
 case "${1:-}" in
   -h|--help|help)
@@ -13,9 +76,12 @@ case "${1:-}" in
 Cách dùng: llmtop [TÙY CHỌN] [CỜ LLAMA-SERVER...]
 
 Khởi chạy Qwen4-35B-A3B (WSL2) kèm giao diện giám sát nhúng LLM Monitor (CPU).
+Nếu server đã đang chạy trên cùng cổng, lệnh sẽ tự động mở thêm 1 cửa sổ TUI mới
+gắn vào server hiện tại thay vì tạo thêm server thứ hai (bấm 'q' chỉ đóng TUI phụ).
 
 Tùy chọn nhanh:
-  (không tham số)      Chạy Qwen4 server + giao diện TUI (--tui, cổng 8080, 128K+10K ctx, 14 luồng)
+  (không tham số)      Chạy server + TUI, hoặc gắn thêm TUI nếu server đã chạy
+  attach               Chỉ gắn thêm TUI vào server đang chạy (không tự khởi chạy)
   --headless           Chạy Qwen4 server chế độ nền (không bật TUI)
   status | --status    Kiểm tra nhanh trạng thái RAM, Weights, Artifacts và Binary
   --port <PORT>        Đổi cổng HTTP (mặc định: 8080), ví dụ: llmtop --port 18500
@@ -26,9 +92,15 @@ EOF
     exit 0
     ;;
   status|--status)
+    PORT_CHECK="$(detect_port "${@:2}")"
     echo "=== Trạng thái Qwen4 / llmtop (WSL2) ==="
     uname -sr
     free -h
+    if server_alive_on_port "$PORT_CHECK"; then
+      echo "  [LIVE] Server đang chạy trên cổng ${PORT_CHECK} (chạy 'llmtop' để mở thêm TUI)"
+    else
+      echo "  [IDLE] Chưa có server chạy trên cổng ${PORT_CHECK}"
+    fi
     echo ""
     for f in \
       "$HOME/models/Qwen4-35B-A3B-abliterated-v1.0-MIX-Q4_K-00001-of-00002.gguf" \
@@ -36,7 +108,7 @@ EOF
       "$HOME/qwen4_artifacts/scr512.bin" \
       "$HOME/qwen4_artifacts/dbasis256.bin" \
       "$HOME/qwen4_artifacts/py65536.txt" \
-      "$HOME/ik_llama_qwen4/build/bin/llama-server" \
+      "$BIN" \
       "$LAUNCHER"; do
       if [[ -e "$f" ]]; then
         echo "  [OK] $f"
@@ -46,11 +118,25 @@ EOF
     done
     exit 0
     ;;
+  attach|--attach)
+    shift
+    TARGET_PORT="$(detect_port "$@")"
+    attach_tui "$TARGET_PORT"
+    ;;
   --headless|--no-tui)
     shift
+    TARGET_PORT="$(detect_port "$@")"
+    if server_alive_on_port "$TARGET_PORT"; then
+      echo "[llmtop] Server đã đang chạy trên cổng ${TARGET_PORT}. Bỏ qua khởi chạy mới."
+      exit 0
+    fi
     exec "$LAUNCHER" "$@"
     ;;
   *)
+    TARGET_PORT="$(detect_port "$@")"
+    if server_alive_on_port "$TARGET_PORT"; then
+      attach_tui "$TARGET_PORT"
+    fi
     exec "$LAUNCHER" --tui "$@"
     ;;
 esac
