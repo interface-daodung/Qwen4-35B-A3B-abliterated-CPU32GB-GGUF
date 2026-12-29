@@ -118,7 +118,7 @@ powershell -ExecutionPolicy Bypass -File .\ps\setup-all.ps1 -RunTui
 powershell -ExecutionPolicy Bypass -File .\ps\status.ps1
 
 # Mở Qwen4 TUI hằng ngày (hỗ trợ tùy chỉnh tham số)
-powershell -ExecutionPolicy Bypass -File .\ps\start-tui.ps1 -Port 8080 -Threads 14 -Ctx 49152 -MtpMax 6
+powershell -ExecutionPolicy Bypass -File .\ps\start-tui.ps1 -Port 8080 -Threads 14 -Ctx 141312 -NPredict 10240 -MtpMax 6
 ```
 
 *(Bạn cũng có thể gõ thẳng lệnh ngắn **`llmtop`** ở bất kỳ cửa sổ PowerShell / Git Bash / WSL / `Win + R` nào sau khi cài xong, hoặc nhấp đúp vào `scripts\start-qwen4-tui.cmd`).*
@@ -138,7 +138,7 @@ llmtop --port 18500     # Đổi cổng hoặc truyền thêm cờ bất kỳ c�
 Script `~/run-qwen4.sh` tự động kiểm tra bộ nhớ đệm Linux và chạy `drop_caches` nếu `buff/cache > 2 GiB` hoặc `available < 22 GiB` trước khi nạp model để tránh hiện tượng thiếu RAM làm tụt tốc độ decode. Có thể ghi đè nhanh qua biến môi trường:
 
 ```bash
-PORT=18500 THREADS=14 CTX=49152 MTP_N_MAX=6 ~/run-qwen4.sh --tui
+PORT=18500 THREADS=14 CTX=141312 N_PREDICT=10240 MTP_N_MAX=6 ~/run-qwen4.sh --tui
 ```
 
 | Biến môi trường | Mặc định | Ý nghĩa |
@@ -146,7 +146,8 @@ PORT=18500 THREADS=14 CTX=49152 MTP_N_MAX=6 ~/run-qwen4.sh --tui
 | `HOST` | `127.0.0.1` | Địa chỉ lắng nghe HTTP API |
 | `PORT` | `8080` | Cổng HTTP OpenAI-compatible (`/v1/chat/completions`) |
 | `THREADS` | `14` | Số luồng CPU chạy suy luận (để chừa 2 luồng cho OS & TUI trên CPU 16 luồng) |
-| `CTX` | `49152` | Độ dài ngữ cảnh tối đa (48K tokens) |
+| `CTX` | `141312` | Tổng slot ngữ cảnh (~138K = 128K input + 10K output) |
+| `N_PREDICT` | `10240` | Giới hạn output mặc định 10K (ưu tiên `max_tokens` của client nếu nhỏ hơn) |
 | `MTP_N_MAX` | `6` | Số token dự đoán tối đa mỗi bước Multi-Token Prediction (`mtp:n_max=6`) |
 | `SKIP_RTR` | `1` | Bật `LLAMA_RTR_SKIP=_exps,blk.40.` giảm ~15s thời gian nạp và giữ nguyên layout expert |
 | `DROP_CACHES` | `1` | Tự động giải phóng page cache cũ nếu RAM trống trong WSL thấp hơn ngưỡng an toàn |

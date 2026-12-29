@@ -5,7 +5,8 @@ set -euo pipefail
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 THREADS="${THREADS:-14}"
-CTX="${CTX:-49152}"
+CTX="${CTX:-141312}"             # 138K tổng slot = 128K context (131072) + 10K output (10240)
+N_PREDICT="${N_PREDICT:-10240}"   # giới hạn output mặc định 10K (client gửi max_tokens sẽ được ưu tiên)
 MTP_N_MAX="${MTP_N_MAX:-6}"
 SKIP_RTR="${SKIP_RTR:-1}"
 DROP_CACHES="${DROP_CACHES:-1}"
@@ -87,14 +88,14 @@ fi
 echo "=== Khởi chạy Qwen4 llama-server ==="
 echo "URL     : http://${HOST}:${PORT}"
 echo "Model   : $MODEL"
-echo "Threads : $THREADS | Ctx: $CTX | MTP n_max: $MTP_N_MAX | SkipRtr: $SKIP_RTR"
+echo "Threads : $THREADS | Ctx: $CTX | MaxOut: $N_PREDICT | MTP n_max: $MTP_N_MAX | SkipRtr: $SKIP_RTR"
 echo "Cache   : ram=${CACHE_RAM}MiB | sim=${CACHE_SIM} | min=${CACHE_MIN} | slot-dir=$SLOT_SAVE_PATH"
 
 exec env "${ENVV[@]}" "$BIN" \
   --host "$HOST" --port "$PORT" \
   -m "$MODEL" \
   --jinja -np 1 -dple \
-  -c "$CTX" -ctk q8_0 -ctv q8_0 \
+  -c "$CTX" -n "$N_PREDICT" -ctk q8_0 -ctv q8_0 \
   -t "$THREADS" -tb "$THREADS" \
   -mtprot q2_K \
   --spec-type "mtp:n_max=$MTP_N_MAX" \

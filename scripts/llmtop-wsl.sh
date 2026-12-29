@@ -15,11 +15,12 @@ Cách dùng: llmtop [TÙY CHỌN] [CỜ LLAMA-SERVER...]
 Khởi chạy Qwen4-35B-A3B (WSL2) kèm giao diện giám sát nhúng LLM Monitor (CPU).
 
 Tùy chọn nhanh:
-  (không tham số)      Chạy Qwen4 server + giao diện TUI (--tui, cổng 8080, 48K ctx, 14 luồng)
+  (không tham số)      Chạy Qwen4 server + giao diện TUI (--tui, cổng 8080, 128K+10K ctx, 14 luồng)
   --headless           Chạy Qwen4 server chế độ nền (không bật TUI)
   status | --status    Kiểm tra nhanh trạng thái RAM, Weights, Artifacts và Binary
   --port <PORT>        Đổi cổng HTTP (mặc định: 8080), ví dụ: llmtop --port 18500
-  -c <CTX>             Đổi độ dài ngữ cảnh (mặc định: 49152), ví dụ: llmtop -c 32768
+  -c <CTX>             Đổi độ dài ngữ cảnh (mặc định: 141312), ví dụ: llmtop -c 49152
+  -n <N_PREDICT>       Đổi giới hạn output tối đa (mặc định: 10240), ví dụ: llmtop -n 4096
   -t <THREADS>         Đổi số luồng CPU (mặc định: 14), ví dụ: llmtop -t 12
 EOF
     exit 0
