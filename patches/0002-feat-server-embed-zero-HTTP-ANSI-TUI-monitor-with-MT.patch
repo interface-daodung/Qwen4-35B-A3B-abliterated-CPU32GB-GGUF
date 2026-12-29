@@ -1,7 +1,7 @@
 From 2376a1ab2dbbc0e56a312525522a8056dff95fc0 Mon Sep 17 00:00:00 2001
 From: MiniPC <local@localhost>
 Date: Mon, 28 Dec 2026 13:18:52 +0000
-Subject: [PATCH 1/2] feat(server): embed zero-HTTP ANSI TUI monitor with MTP
+Subject: [PATCH 1/3] feat(server): embed zero-HTTP ANSI TUI monitor with MTP
  Accept % and Cache Hit %
 
 ---
@@ -1483,7 +1483,7 @@ index 354e721..0464290 100755
 From d416124015948ef1295a4968cb39ab0826347075 Mon Sep 17 00:00:00 2001
 From: MiniPC <local@localhost>
 Date: Tue, 29 Dec 2026 01:34:34 +0000
-Subject: [PATCH 2/2] feat(tui): responsive Full/Medium/Mini layouts, live
+Subject: [PATCH 2/3] feat(tui): responsive Full/Medium/Mini layouts, live
  Prefill/Decode switching, indeterminate bar, history fix
 
 ---
@@ -2731,6 +2731,140 @@ index b748a95..1249a86 100644
      );
  
  private:
+-- 
+2.43.0
+
+
+From f8922194d83937b93078fb691adec4e0b298cad2 Mon Sep 17 00:00:00 2001
+From: MiniPC <local@localhost>
+Date: Tue, 29 Dec 2026 02:03:56 +0000
+Subject: [PATCH 3/3] fix(tui): eliminate flicker with line-diff buffer and DEC
+ synchronized output (?2026h)
+
+---
+ examples/server/server-tui.cpp | 59 +++++++++++++++++++++++++++++-----
+ 1 file changed, 51 insertions(+), 8 deletions(-)
+
+diff --git a/examples/server/server-tui.cpp b/examples/server/server-tui.cpp
+index 76378da..03f8a80 100644
+--- a/examples/server/server-tui.cpp
++++ b/examples/server/server-tui.cpp
+@@ -574,7 +574,6 @@ std::string render_mini(
+         return std::string(th.border) + "│" + RST + pad_ansi(content, inner) + th.border + "│" + RST + "\033[K\n";
+     };
+     std::ostringstream os;
+-    os << "\033[H\033[J";
+ 
+     const std::string badge = frozen ? "[FRZ]" : (v.is_loading ? "[LD]" : "[LIVE]");
+     const char * bcol = frozen ? th.warn : (v.is_loading ? th.warn : th.ok);
+@@ -697,7 +696,6 @@ std::string render_medium(
+     };
+ 
+     std::ostringstream os;
+-    os << "\033[H\033[J";
+ 
+     const std::string badge = frozen ? "[FROZEN]" : (v.is_loading ? "[LOAD]" : "[LIVE]");
+     const char * bcol = frozen ? th.warn : (v.is_loading ? th.warn : th.ok);
+@@ -918,7 +916,6 @@ std::string server_tui::render_frame(
+     };
+ 
+     std::ostringstream os;
+-    os << "\033[H\033[J";
+ 
+     // 1. Top Title
+     os << th.border << "┌" << hline(inner) << "┐" << RST << "\033[K\n";
+@@ -1159,11 +1156,27 @@ void server_tui::run_loop() {
+             off += static_cast<size_t>(n);
+         }
+     };
+-    write_all("\033[?1049h\033[?25l\033[2J");
++    auto split_lines = [](const std::string & frame) {
++        std::vector<std::string> lines;
++        size_t start = 0;
++        while (start < frame.size()) {
++            size_t nl = frame.find('\n', start);
++            if (nl == std::string::npos) {
++                lines.push_back(frame.substr(start));
++                break;
++            }
++            lines.push_back(frame.substr(start, nl - start));
++            start = nl + 1;
++        }
++        return lines;
++    };
++    // Enter alternate screen, hide cursor, enable synchronized output support, clear once
++    write_all("\033[?1049h\033[?25l\033[2J\033[H");
+ 
+     llm_sysinfo_reader sys;
+     llm_sysinfo_snapshot last_si = sys.sample();
+     std::deque<double> decode_hist, prefill_hist, disk_hist;
++    std::vector<std::string> prev_lines;
+     constexpr size_t HMAX = 48;
+     uint64_t tick = 0;
+     int prev_cols = 0, prev_rows = 0;
+@@ -1178,12 +1191,12 @@ void server_tui::run_loop() {
+             if (ws.ws_col > 0) cols = ws.ws_col;
+             if (ws.ws_row > 0) rows = ws.ws_row;
+         }
+-        const bool resized = (cols != prev_cols || rows != prev_rows);
++        const bool resized = (prev_cols != 0 && (cols != prev_cols || rows != prev_rows));
+         prev_cols = cols;
+         prev_rows = rows;
+ 
+         const bool do_force = force_refresh_.exchange(false);
+-        if (!frozen_.load() || do_force || resized) {
++        if (!frozen_.load() || do_force || resized || prev_lines.empty()) {
+             if (!frozen_.load()) {
+                 ++tick;
+                 last_si = sys.sample();
+@@ -1210,7 +1223,37 @@ void server_tui::run_loop() {
+                 last_si, cols, rows, theme_idx_.load(), frozen_.load(), show_help_.load(),
+                 tick, decode_hist, prefill_hist, disk_hist
+             );
+-            write_all(frame);
++            const auto lines = split_lines(frame);
++
++            // Ratatui-style double-buffered line diff wrapped in DEC Synchronized Output (?2026h/?2026l)
++            // -> atomic vblank swap, ZERO full-screen erase flash, minimal bytes written per tick!
++            std::string diff;
++            diff.reserve(frame.size() + 128);
++            diff += "\033[?2026h";
++            if (resized || do_force) {
++                diff += "\033[2J";
++                prev_lines.clear();
++            }
++            const size_t n = lines.size();
++            const size_t pn = prev_lines.size();
++            for (size_t i = 0; i < n; ++i) {
++                if (i >= pn || lines[i] != prev_lines[i]) {
++                    char pos[32];
++                    std::snprintf(pos, sizeof(pos), "\033[%zu;1H", i + 1);
++                    diff += pos;
++                    diff += lines[i];
++                }
++            }
++            if (pn > n) {
++                char pos[32];
++                std::snprintf(pos, sizeof(pos), "\033[%zu;1H\033[J", n + 1);
++                diff += pos;
++            }
++            diff += "\033[?2026l";
++            if (diff.size() > 16) {
++                write_all(diff);
++            }
++            prev_lines = lines;
+         }
+ 
+         for (int step = 0; step < 5 && running_.load() && !force_refresh_.load(); ++step) {
+@@ -1219,7 +1262,7 @@ void server_tui::run_loop() {
+         }
+     }
+ 
+-    write_all("\033[?25h\033[?1049l");
++    write_all("\033[?2026l\033[?25h\033[?1049l");
+     raw_off(STDIN_FILENO);
+     if (quit_requested_.load() && on_quit_) {
+         on_quit_();
 -- 
 2.43.0
 
