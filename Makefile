@@ -15,7 +15,7 @@ WSL_SWAP      ?= 8GB
 FORCE         ?= 0
 
 .DEFAULT_GOAL := help
-.PHONY: help wsl deps download config build verify status tui run setup all
+.PHONY: help wsl cli deps download config build verify status tui run setup all
 
 # ==============================================================================
 # NHÁNH WINDOWS: Tự cài/cấu hình WSL2 và ủy quyền lệnh Make vào bên trong WSL2
@@ -33,6 +33,7 @@ help:
 	@Write-Host "  make all        : Chay tron goi A->Z (Cai WSL -> Deps -> Download -> Patch & Build -> Mo TUI)"
 	@Write-Host "  make setup      : Cai dat & build xong xuoi (khong tu mo TUI)"
 	@Write-Host "  make wsl        : Kiem tra / tu cai WSL2 ($(WSL_DISTRO)), .wslconfig ($(WSL_MEM) RAM) & High Performance"
+	@Write-Host "  make cli        : Cai lenh tat toan cuc 'llmtop' cho PowerShell / Win+R / Git Bash / WSL"
 	@Write-Host "  make deps       : Cai goi build C++ (cmake, g++, git) & hf CLI trong WSL"
 	@Write-Host "  make download   : [Buoc 1] Tai 2 shard GGUF + 3 file artifacts tu $(HF_REPO)"
 	@Write-Host "  make config     : [Buoc 2] Clone/cap nhat bo patch & script ($(CFG_BRANCH)) vao ~/qwen4-cfg"
@@ -48,6 +49,9 @@ help:
 wsl:
 	@& "$(PS_DIR)/install-wsl.ps1" -Distro "$(WSL_DISTRO)" -Memory "$(WSL_MEM)" -Swap "$(WSL_SWAP)"
 
+cli:
+	@& "$(PS_DIR)/install-cli.ps1" -Distro "$(WSL_DISTRO)"
+
 deps download config build verify tui run:
 	@& "$(PS_DIR)/wsl-make.ps1" -Distro "$(WSL_DISTRO)" -Target "$@" -Force "$(FORCE)" -HfRepo "$(HF_REPO)" -CfgRepo "$(CFG_REPO)" -CfgBranch "$(CFG_BRANCH)" -EngineRepo "$(ENGINE_REPO)" -EngineCommit "$(ENGINE_COMMIT)"
 
@@ -56,6 +60,7 @@ status:
 
 setup: wsl
 	@& "$(PS_DIR)/wsl-make.ps1" -Distro "$(WSL_DISTRO)" -Target "setup" -Force "$(FORCE)" -HfRepo "$(HF_REPO)" -CfgRepo "$(CFG_REPO)" -CfgBranch "$(CFG_BRANCH)" -EngineRepo "$(ENGINE_REPO)" -EngineCommit "$(ENGINE_COMMIT)"
+	@& "$(PS_DIR)/install-cli.ps1" -Distro "$(WSL_DISTRO)"
 
 all: setup tui
 
@@ -95,6 +100,17 @@ help:
 
 wsl:
 	@echo "[OK] Đang chạy trực tiếp bên trong môi trường Linux / WSL2."
+
+cli:
+	@SRC_CFG="$(CFG_DIR)"; \
+	[[ -f "$$SRC_CFG/scripts/llmtop-wsl.sh" ]] || SRC_CFG="$(MKFILE_DIR)"; \
+	mkdir -p "$$HOME/.local/bin"; \
+	tr -d '\r' < "$$SRC_CFG/scripts/llmtop-wsl.sh" > "$$HOME/.local/bin/llmtop"; \
+	chmod +x "$$HOME/.local/bin/llmtop"; \
+	if ! grep -q '\.local/bin' "$$HOME/.bashrc" 2>/dev/null; then \
+		printf '\nexport PATH="$$HOME/.local/bin:$$PATH"\n' >> "$$HOME/.bashrc"; \
+	fi; \
+	echo "[OK] Đã cài lệnh 'llmtop' tại $$HOME/.local/bin/llmtop"
 
 deps:
 	@echo "=== [0/4] Kiểm tra & cài đặt công cụ build + Hugging Face CLI ==="
@@ -183,8 +199,13 @@ build: deps
 	cd "$(ENGINE_DIR)" && cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON && \
 		cmake --build build --config Release -j "$$(nproc)" --target llama-server; \
 	cp "$$SRC_CFG/scripts/run-qwen4-wsl.sh" "$(LAUNCHER)" && chmod +x "$(LAUNCHER)"; \
+	if [[ -f "$$SRC_CFG/scripts/llmtop-wsl.sh" ]]; then \
+		mkdir -p "$$HOME/.local/bin"; \
+		tr -d '\r' < "$$SRC_CFG/scripts/llmtop-wsl.sh" > "$$HOME/.local/bin/llmtop"; \
+		chmod +x "$$HOME/.local/bin/llmtop"; \
+	fi; \
 	echo "[OK] Binary : $(ENGINE_DIR)/build/bin/llama-server"; \
-	echo "[OK] Script : $(LAUNCHER)"
+	echo "[OK] Script : $(LAUNCHER) (lệnh tắt: llmtop)"
 
 verify:
 	@SRC_CFG="$(CFG_DIR)"; \

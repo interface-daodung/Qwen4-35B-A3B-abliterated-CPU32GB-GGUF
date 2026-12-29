@@ -42,6 +42,9 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $wslMake -Distro $Distro -Target "build" -Force $forceVal -HfRepo $HfRepo
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# Cài lệnh tắt toàn cục 'llmtop' cho PowerShell / Win+R / Git Bash / WSL
+& (Join-Path $PSScriptRoot "install-cli.ps1") -Distro $Distro
+
 if ($Verify) {
     & $wslMake -Distro $Distro -Target "verify" -Force $forceVal -HfRepo $HfRepo
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -49,8 +52,8 @@ if ($Verify) {
 
 Write-Host ""
 Write-Host "[HOÀN TẤT] Qwen4-35B-A3B + Embedded TUI đã sẵn sàng!" -ForegroundColor Green
-Write-Host "  -> Mở giao diện TUI : .\ps\start-tui.ps1   (hoặc: make tui)" -ForegroundColor Cyan
-Write-Host "  -> Kiểm tra hệ thống: .\ps\status.ps1      (hoặc: make status)" -ForegroundColor Cyan
+Write-Host "  -> Mở giao diện TUI từ bất kỳ đâu : llmtop" -ForegroundColor Cyan
+Write-Host "  -> Kiểm tra hệ thống              : llmtop status  (hoặc: make status)" -ForegroundColor Cyan
 
 if ($RunTui) {
     & (Join-Path $PSScriptRoot "start-tui.ps1") -Distro $Distro

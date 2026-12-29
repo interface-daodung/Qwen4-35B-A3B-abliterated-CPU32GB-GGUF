@@ -121,7 +121,15 @@ powershell -ExecutionPolicy Bypass -File .\ps\status.ps1
 powershell -ExecutionPolicy Bypass -File .\ps\start-tui.ps1 -Port 8080 -Threads 14 -Ctx 49152 -MtpMax 6
 ```
 
-*(Bạn cũng có thể nhấp đúp trực tiếp vào `scripts\start-qwen4-tui.cmd` trên Windows Explorer để mở TUI).*
+*(Bạn cũng có thể gõ thẳng lệnh ngắn **`llmtop`** ở bất kỳ cửa sổ PowerShell / Git Bash / WSL / `Win + R` nào sau khi cài xong, hoặc nhấp đúp vào `scripts\start-qwen4-tui.cmd`).*
+
+### Lệnh tắt toàn cục `llmtop` (sau khi chạy `make setup` hoặc `make cli`)
+```powershell
+llmtop                  # Mở ngay Qwen4 server (WSL2) kèm giao diện TUI
+llmtop status           # Kiểm tra nhanh RAM, Weights, Artifacts & Binary
+llmtop --headless       # Chạy server chế độ nền (không mở TUI)
+llmtop --port 18500     # Đổi cổng hoặc truyền thêm cờ bất kỳ của llama-server
+```
 
 ---
 
