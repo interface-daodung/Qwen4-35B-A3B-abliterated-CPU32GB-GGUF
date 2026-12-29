@@ -5,7 +5,7 @@ set -euo pipefail
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 THREADS="${THREADS:-14}"
-CTX="${CTX:-141312}"             # 138K tổng slot = 128K context (131072) + 10K output (10240)
+CTX="${CTX:-133120}"             # 130K tổng slot (dư vùng đệm an toàn cho client 100K input + 10K output)
 N_PREDICT="${N_PREDICT:-10240}"   # giới hạn output mặc định 10K (client gửi max_tokens sẽ được ưu tiên)
 MTP_N_MAX="${MTP_N_MAX:-6}"
 SKIP_RTR="${SKIP_RTR:-1}"
@@ -16,6 +16,8 @@ CACHE_RAM="${CACHE_RAM:-4096}"             # 4 GiB RAM cache cho prefix (an toà
 CACHE_SIM="${CACHE_SIM:-0.15}"             # hạ từ 0.50 -> 0.15 để vẫn trúng cache prefix 2K-4K khi chat dài 15K-25K
 CACHE_MIN="${CACHE_MIN:-128}"              # tối thiểu 128 token trùng để kích hoạt tái sử dụng cache
 SLOT_SAVE_PATH="${SLOT_SAVE_PATH:-$HOME/qwen4_cache}"
+AUTO_RESTORE="${AUTO_RESTORE:-1}"          # tự nạp lại prefix sau khi server sẵn sàng (1=bật, 0=tắt)
+AUTO_RESTORE_PREFIX="${AUTO_RESTORE_PREFIX:-opencode}" # tên file trong SLOT_SAVE_PATH (không kèm .bin)
 
 BIN="$HOME/ik_llama_qwen4/build/bin/llama-server"
 ART="$HOME/qwen4_artifacts"
@@ -90,6 +92,30 @@ echo "URL     : http://${HOST}:${PORT}"
 echo "Model   : $MODEL"
 echo "Threads : $THREADS | Ctx: $CTX | MaxOut: $N_PREDICT | MTP n_max: $MTP_N_MAX | SkipRtr: $SKIP_RTR"
 echo "Cache   : ram=${CACHE_RAM}MiB | sim=${CACHE_SIM} | min=${CACHE_MIN} | slot-dir=$SLOT_SAVE_PATH"
+
+# Tự động nạp lại prefix đã lưu (ví dụ opencode.bin) ngay khi server sẵn sàng
+# Chạy nền & ghi log riêng để không làm nhiễu màn hình TUI.
+PREFIX_FILE="${SLOT_SAVE_PATH}/${AUTO_RESTORE_PREFIX}.bin"
+if [[ "$AUTO_RESTORE" == "1" && -f "$PREFIX_FILE" ]]; then
+  echo "Prefix  : auto-restore ${PREFIX_FILE} sau khi /health OK"
+  (
+    exec >/tmp/qwen4-prefix-restore.log 2>&1
+    echo "[$(date '+%F %T')] Waiting for http://${HOST}:${PORT}/health ..."
+    for _ in $(seq 1 120); do
+      if curl -fsS --max-time 1 "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+        echo "[$(date '+%F %T')] Restoring ${AUTO_RESTORE_PREFIX}.bin into slot 0..."
+        curl -sS --max-time 30 -X POST \
+          -H "Content-Type: application/json" \
+          -d "{\"filename\":\"${AUTO_RESTORE_PREFIX}.bin\"}" \
+          "http://${HOST}:${PORT}/slots/0?action=restore" || true
+        echo ""
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "[$(date '+%F %T')] Timeout waiting for /health"
+  ) &
+fi
 
 exec env "${ENVV[@]}" "$BIN" \
   --host "$HOST" --port "$PORT" \

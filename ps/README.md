@@ -32,6 +32,6 @@ powershell -ExecutionPolicy Bypass -File .\ps\setup-all.ps1
 # Kiểm tra trạng thái toàn hệ thống
 powershell -ExecutionPolicy Bypass -File .\ps\status.ps1
 
-# Khởi chạy Qwen4 TUI hằng ngày (có thể tùy biến -Port 8080 -Threads 14 -Ctx 141312 -NPredict 10240 -MtpMax 6)
+# Khởi chạy Qwen4 TUI hằng ngày (có thể tùy biến -Port 8080 -Threads 14 -Ctx 133120 -NPredict 10240 -MtpMax 6)
 powershell -ExecutionPolicy Bypass -File .\ps\start-tui.ps1
 ```

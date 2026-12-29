@@ -85,9 +85,12 @@ Tùy chọn nhanh:
   --headless           Chạy Qwen4 server chế độ nền (không bật TUI)
   status | --status    Kiểm tra nhanh trạng thái RAM, Weights, Artifacts và Binary
   --port <PORT>        Đổi cổng HTTP (mặc định: 8080), ví dụ: llmtop --port 18500
-  -c <CTX>             Đổi độ dài ngữ cảnh (mặc định: 141312), ví dụ: llmtop -c 49152
+  -c <CTX>             Đổi độ dài ngữ cảnh (mặc định: 133120), ví dụ: llmtop -c 49152
   -n <N_PREDICT>       Đổi giới hạn output tối đa (mặc định: 10240), ví dụ: llmtop -n 4096
   -t <THREADS>         Đổi số luồng CPU (mặc định: 14), ví dụ: llmtop -t 12
+  save-prefix [TÊN]    Lưu KV prefix slot 0 xuống ~/qwen4_cache/<TÊN>.bin (mặc định: opencode)
+  restore-prefix [TÊN] Nạp lại ~/qwen4_cache/<TÊN>.bin vào slot 0 (tự chạy khi khởi động nếu có)
+  list-prefix          Liệt kê các file prefix đã lưu trong ~/qwen4_cache/
 EOF
     exit 0
     ;;
@@ -116,6 +119,56 @@ EOF
         echo "  [!!] THIẾU: $f"
       fi
     done
+    exit 0
+    ;;
+  save-prefix)
+    shift
+    NAME="opencode"
+    if [[ $# -gt 0 && "${1:-}" != -* ]]; then
+      NAME="${1%.bin}"
+      shift
+    fi
+    TARGET_PORT="$(detect_port "$@")"
+    CACHE_DIR="${SLOT_SAVE_PATH:-$HOME/qwen4_cache}"
+    mkdir -p "$CACHE_DIR"
+    echo "[llmtop] Đang lưu KV prefix slot 0 -> ${CACHE_DIR}/${NAME}.bin (cổng ${TARGET_PORT})..."
+    RESP="$(curl -fsS --max-time 60 -X POST \
+      -H "Content-Type: application/json" \
+      -d "{\"filename\":\"${NAME}.bin\"}" \
+      "http://127.0.0.1:${TARGET_PORT}/slots/0?action=save")"
+    echo "$RESP"
+    ls -lh "${CACHE_DIR}/${NAME}.bin" 2>/dev/null || true
+    exit 0
+    ;;
+  restore-prefix)
+    shift
+    NAME="opencode"
+    if [[ $# -gt 0 && "${1:-}" != -* ]]; then
+      NAME="${1%.bin}"
+      shift
+    fi
+    TARGET_PORT="$(detect_port "$@")"
+    CACHE_DIR="${SLOT_SAVE_PATH:-$HOME/qwen4_cache}"
+    if [[ ! -f "${CACHE_DIR}/${NAME}.bin" ]]; then
+      echo "[LỖI] Không tìm thấy file: ${CACHE_DIR}/${NAME}.bin" >&2
+      exit 1
+    fi
+    echo "[llmtop] Đang nạp KV prefix ${CACHE_DIR}/${NAME}.bin -> slot 0 (cổng ${TARGET_PORT})..."
+    curl -fsS --max-time 60 -X POST \
+      -H "Content-Type: application/json" \
+      -d "{\"filename\":\"${NAME}.bin\"}" \
+      "http://127.0.0.1:${TARGET_PORT}/slots/0?action=restore"
+    echo ""
+    exit 0
+    ;;
+  list-prefix)
+    CACHE_DIR="${SLOT_SAVE_PATH:-$HOME/qwen4_cache}"
+    echo "=== Prefix đã lưu tại ${CACHE_DIR} ==="
+    if [[ -d "$CACHE_DIR" ]]; then
+      ls -lh "$CACHE_DIR"/*.bin 2>/dev/null || echo "  (chưa có file .bin nào)"
+    else
+      echo "  (thư mục chưa tồn tại)"
+    fi
     exit 0
     ;;
   attach|--attach)

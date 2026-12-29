@@ -4,7 +4,7 @@ param(
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8080,
     [int]$Threads = 14,
-    [int]$Ctx = 141312,
+    [int]$Ctx = 133120,
     [int]$NPredict = 10240,
     [int]$MtpMax = 6,
     [switch]$NoDropCaches,
