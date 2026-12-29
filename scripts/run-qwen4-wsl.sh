@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # Cấu hình mặc định (có thể override bằng biến môi trường)
@@ -10,9 +10,17 @@ MTP_N_MAX="${MTP_N_MAX:-6}"
 SKIP_RTR="${SKIP_RTR:-1}"
 DROP_CACHES="${DROP_CACHES:-1}"
 
+# Prompt / Prefill Cache tối ưu cho OpenCode (tái sử dụng system prompt + tool definitions)
+CACHE_RAM="${CACHE_RAM:-4096}"             # 4 GiB RAM cache cho prefix (an toàn trên WSL 28 GiB)
+CACHE_SIM="${CACHE_SIM:-0.15}"             # hạ từ 0.50 -> 0.15 để vẫn trúng cache prefix 2K-4K khi chat dài 15K-25K
+CACHE_MIN="${CACHE_MIN:-128}"              # tối thiểu 128 token trùng để kích hoạt tái sử dụng cache
+SLOT_SAVE_PATH="${SLOT_SAVE_PATH:-$HOME/qwen4_cache}"
+
 BIN="$HOME/ik_llama_qwen4/build/bin/llama-server"
 ART="$HOME/qwen4_artifacts"
 MODEL="${MODEL_PATH:-$HOME/models/Qwen4-35B-A3B-abliterated-v1.0-MIX-Q4_K-00001-of-00002.gguf}"
+
+mkdir -p "$SLOT_SAVE_PATH"
 
 if [[ ! -x "$BIN" ]]; then
   echo "[LỖI] Không tìm thấy binary: $BIN" >&2
@@ -80,6 +88,7 @@ echo "=== Khởi chạy Qwen4 llama-server ==="
 echo "URL     : http://${HOST}:${PORT}"
 echo "Model   : $MODEL"
 echo "Threads : $THREADS | Ctx: $CTX | MTP n_max: $MTP_N_MAX | SkipRtr: $SKIP_RTR"
+echo "Cache   : ram=${CACHE_RAM}MiB | sim=${CACHE_SIM} | min=${CACHE_MIN} | slot-dir=$SLOT_SAVE_PATH"
 
 exec env "${ENVV[@]}" "$BIN" \
   --host "$HOST" --port "$PORT" \
@@ -89,5 +98,9 @@ exec env "${ENVV[@]}" "$BIN" \
   -t "$THREADS" -tb "$THREADS" \
   -mtprot q2_K \
   --spec-type "mtp:n_max=$MTP_N_MAX" \
+  --cache-ram "$CACHE_RAM" \
+  --cache-ram-similarity "$CACHE_SIM" \
+  --cache-ram-n-min "$CACHE_MIN" \
+  --slot-save-path "$SLOT_SAVE_PATH" \
   -rtr --metrics \
   "$@"
